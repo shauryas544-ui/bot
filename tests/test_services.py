@@ -651,6 +651,146 @@ class TestProgressTracking(unittest.TestCase):
             self.assertIn("[es]", r)
         self.assertGreater(len(batch_calls), 0)
 
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_translate_batch_brackets_no_false_split(self, mock_translate):
+        """Ensure [*], [@], [#], [$], [1] inside document text never trigger false delimiter splits."""
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        inputs = [
+            "Note [1]: Always check [*] before proceeding.",
+            "Cost is [$]100 and tag is [@]user and [#]section.",
+            "Final sentence stays aligned.",
+        ]
+        results = translate_batch(inputs, target_lang="hi")
+        self.assertEqual(len(results), 3)
+        self.assertIn("[*]", results[0])
+        self.assertIn("[@]user", results[1])
+        self.assertIn("Final sentence stays aligned", results[2])
+
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_translate_batch_oversized_item(self, mock_translate):
+        """Ensure oversized >3500 char items (e.g. dense PDF pages) get chunked cleanly and reassembled."""
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        long_para = " ".join(f"Sentence number {i} is present here." for i in range(150))  # ~5700 chars
+        self.assertGreater(len(long_para), 3500)
+        results = translate_batch(["Short start.", long_para, "Short end."], target_lang="hi")
+        self.assertEqual(len(results), 3)
+        self.assertIn("Sentence number 0", results[1])
+        self.assertIn("Sentence number 149", results[1])
+        self.assertIn("Short end.", results[2])
+
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_translate_txt_single_newline_preservation(self, mock_translate):
+        """Ensure single-newline TXT files preserve line boundaries across chunks instead of gluing text."""
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "single_nl_input.txt")
+        output_file = os.path.join(TEMP_DIR, "single_nl_output.txt")
+        lines = [f"Line number {i} with meaningful English prose words to exceed chunk limits easily." for i in range(80)]
+        with open(input_file, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+
+        try:
+            res_path = translate_txt(input_file, output_file, target_lang="hi")
+            with open(res_path, "r", encoding="utf-8") as f:
+                out_text = f.read()
+            # No word-gluing across chunks like 'easily.[hi]'
+            self.assertNotIn("easily.[hi]", out_text)
+            self.assertIn("Line number 0", out_text)
+            self.assertIn("Line number 79", out_text)
+        finally:
+            for p in (input_file, output_file):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_translate_docx_headers_and_nested_tables(self, mock_translate):
+        """Ensure DOCX translation includes headers/footers and nested tables cleanly."""
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "complex_input.docx")
+        output_file = os.path.join(TEMP_DIR, "complex_output.docx")
+
+        doc = docx.Document()
+        doc.sections[0].header.paragraphs[0].text = "Document Header Title"
+        doc.add_paragraph("Body paragraph one.")
+        tbl = doc.add_table(rows=1, cols=2)
+        tbl.cell(0, 0).text = "Outer cell"
+        nested = tbl.cell(0, 1).add_table(rows=1, cols=1)
+        nested.cell(0, 0).text = "Nested cell text"
+        doc.save(input_file)
+
+        try:
+            res_path = translate_docx(input_file, output_file, target_lang="fr")
+            out_doc = docx.Document(res_path)
+            self.assertIn("[fr]", out_doc.sections[0].header.paragraphs[0].text)
+            self.assertIn("[fr]", out_doc.paragraphs[0].text)
+            self.assertIn("[fr]", out_doc.tables[0].cell(0, 0).text)
+            self.assertIn("[fr]", out_doc.tables[0].cell(0, 1).tables[0].cell(0, 0).text)
+        finally:
+            for p in (input_file, output_file):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_translate_epub_inline_formatting_and_extended_tags(self, mock_translate):
+        """Ensure inline tags in EPUB paragraphs translate coherently and extended tags like <u> are translated."""
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "inline_input.epub")
+        output_file = os.path.join(TEMP_DIR, "inline_output.epub")
+
+        book = epub.EpubBook()
+        book.set_identifier("test-inline-epub")
+        book.set_title("Inline EPUB")
+        book.set_language("en")
+
+        c1 = epub.EpubHtml(title="Chapter 1", file_name="c1.xhtml", lang="en")
+        c1.content = (
+            '<html><body>'
+            '<p><a id="p1"></a>She looked at <i>John</i> and whispered.</p>'
+            '<div><u>Underlined note</u></div>'
+            '</body></html>'
+        )
+        book.add_item(c1)
+        book.spine = ["nav", c1]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        epub.write_epub(input_file, book)
+
+        try:
+            res_path = translate_epub(input_file, output_file, target_lang="hi")
+            read_b = epub.read_epub(res_path)
+            docs = list(read_b.get_items_of_type(ebooklib.ITEM_DOCUMENT))
+            html_out = docs[0].get_content().decode("utf-8")
+            self.assertIn("[hi]", html_out)
+            self.assertIn("<i>", html_out)
+            self.assertIn("<u>[hi] Underlined note</u>", html_out)
+            self.assertIn('id="p1"', html_out)
+        finally:
+            for p in (input_file, output_file):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_clean_pdf_page_text(self):
+        """Verify PDF hyphenation healing and hard line-wrap unwrapping."""
+        from services.translator import _clean_pdf_page_text
+        raw = "This is an inter-\nnational book about\nmany great things.\n\n- First bullet\n- Second bullet"
+        cleaned = _clean_pdf_page_text(raw)
+        self.assertIn("international book about many great things.", cleaned)
+        self.assertIn("- First bullet\n- Second bullet", cleaned)
+
+    def test_failed_translation_does_not_poison_cache(self):
+        """When all engines fail and return untranslated source text, _TRANSLATION_CACHE must not store it."""
+        from services.translator import clear_translation_cache, _get_from_cache
+        clear_translation_cache()
+        sample = "Unique sentence that fails upstream temporarily"
+        with patch("services.translator._translate_single_chunk_raw", return_value=(sample, False)):
+            res = translate_batch([sample], target_lang="hi")
+            self.assertEqual(res[0], sample)
+            self.assertIsNone(_get_from_cache(sample, "hi", "auto"))
+
 
 if __name__ == "__main__":
     unittest.main()
