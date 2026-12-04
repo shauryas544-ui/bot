@@ -33,8 +33,38 @@ from services.backup import (
     format_direct_text_backup,
 )
 from config import save_backup_chat_id_to_env, get_backup_chat_id
+from services.database import is_group_allowed, get_setting, get_user_preferred_language, upsert_group
+from services.access import enforce_user_access, record_usage_event
+from handlers.admin import handle_admin_text_input
 
 logger = logging.getLogger("telegram_doc_bot.files")
+
+
+def _is_group_processing_permitted(chat) -> bool:
+    """
+    Checks whether passive text/document processing is allowed in the current chat.
+    - Private chats: allowed (still subject to per-user Owner approval!).
+    - Secret backup group & unapproved/disabled groups: returns False silently to protect privacy.
+    - Owner-enabled groups: returns True, while still requiring individual per-user Owner approval.
+    """
+    if not chat:
+        return True
+    c_type = getattr(chat, "type", "private")
+    if c_type not in ("group", "supergroup"):
+        return True
+    raw_cid = getattr(chat, "id", None)
+    if not isinstance(raw_cid, int) or isinstance(raw_cid, bool):
+        return False
+    cid = raw_cid
+
+    backup_id = str(get_backup_chat_id() or "")
+    if backup_id and str(cid) == backup_id:
+        return False
+
+    upsert_group(cid, getattr(chat, "title", None), c_type)
+    if get_setting("allow_groups", "0") != "1":
+        return False
+    return is_group_allowed(cid)
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -100,10 +130,9 @@ async def safe_send_document_with_retry(
 async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles incoming documents (.txt, .docx, .epub, .pdf).
-    Downloads asynchronously to local temporary storage and presents
-    action keyboard: Translate File or Split File.
+    Requires Owner approval before downloading or processing any file.
     """
-    if update.effective_chat and update.effective_chat.type in ["group", "supergroup"]:
+    if not _is_group_processing_permitted(update.effective_chat):
         return
 
     message = update.message
@@ -112,6 +141,9 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
 
     user = update.effective_user
     if not user:
+        return
+
+    if not await enforce_user_access(update, context, action_label="upload_document"):
         return
 
     doc = message.document
@@ -199,6 +231,10 @@ async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAUL
     Informs users sending photos, videos, voice notes, stickers, or audio
     that only text and documents (.txt, .docx, .epub, .pdf) are supported.
     """
+    if not _is_group_processing_permitted(update.effective_chat):
+        return
+    if not await enforce_user_access(update, context, action_label="media_message"):
+        return
     if update.message:
         await update.message.reply_text(
             "⚠️ *Unsupported Media Type*\n\n"
@@ -212,10 +248,10 @@ async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAUL
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
     Handles plain text messages:
-    - If user is awaiting split count: validates input, executes splitting, transmits parts.
-    - If user is not awaiting split count: presents Translate Text or Split Text options.
+    - Consumes active Owner/Admin ID prompts first.
+    - Enforces Owner approval strictly before translation or splitting.
     """
-    if update.effective_chat and update.effective_chat.type in ["group", "supergroup"]:
+    if not _is_group_processing_permitted(update.effective_chat):
         return
 
     message = update.message
@@ -226,7 +262,14 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if not user:
         return
 
+    if await handle_admin_text_input(update, context):
+        return
+
+    if not await enforce_user_access(update, context, action_label="text_message"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     raw_text = message.text.strip()
 
     # -----------------------------------------------------------------------
@@ -310,6 +353,18 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"✅ *Splitting Completed!*\nSent {total_parts} file part(s).",
                 parse_mode=ParseMode.MARKDOWN,
             )
+
+            try:
+                await record_usage_event(
+                    bot_inst,
+                    user,
+                    update.effective_chat,
+                    stat_type="split",
+                    action="split_file",
+                    details=f"{active_file.name} -> {total_parts} parts ({split_desc})",
+                )
+            except Exception:
+                pass
 
         except Exception as exc:
             logger.error(f"Error executing file split: {exc}", exc_info=True)

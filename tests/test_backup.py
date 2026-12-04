@@ -163,16 +163,32 @@ class TestBackupHandlers(unittest.IsolatedAsyncioTestCase):
         update.effective_chat.id = -10055667788
         update.effective_chat.title = "Secret Archive Group"
         update.effective_chat.type = "supergroup"
+        update.effective_user.id = 777000111
         update.message.delete = AsyncMock()
         update.effective_chat.send_message = AsyncMock()
         context = MagicMock()
 
-        with patch("handlers.commands.save_backup_chat_id_to_env") as mock_save:
-            with patch("handlers.commands.asyncio.sleep", new_callable=AsyncMock):
-                await set_backup_group_handler(update, context)
+        with patch.dict(os.environ, {"OWNER_ID": "777000111"}):
+            with patch("handlers.commands.save_backup_chat_id_to_env") as mock_save:
+                with patch("handlers.commands.asyncio.sleep", new_callable=AsyncMock):
+                    await set_backup_group_handler(update, context)
 
-            mock_save.assert_called_once_with("-10055667788")
-            update.message.delete.assert_awaited_once()
+                mock_save.assert_called_once_with("-10055667788")
+                update.message.delete.assert_awaited_once()
+
+    async def test_non_owner_cannot_hijack_backup_group(self):
+        update = MagicMock()
+        update.effective_chat.id = -10055667799
+        update.effective_chat.title = "Attacker Group"
+        update.effective_chat.type = "supergroup"
+        update.effective_user.id = 888000222
+        update.message.delete = AsyncMock()
+        context = MagicMock()
+
+        with patch.dict(os.environ, {"OWNER_ID": "777000111"}):
+            with patch("handlers.commands.save_backup_chat_id_to_env") as mock_save:
+                await set_backup_group_handler(update, context)
+                mock_save.assert_not_called()
 
     async def test_my_chat_member_handler_auto_registers(self):
         update = MagicMock()
@@ -180,11 +196,13 @@ class TestBackupHandlers(unittest.IsolatedAsyncioTestCase):
         update.effective_chat.title = "Target Group"
         update.effective_chat.type = "supergroup"
         update.my_chat_member.new_chat_member.status = "administrator"
+        update.my_chat_member.from_user.id = 777000111
         context = MagicMock()
 
-        with patch("handlers.commands.save_backup_chat_id_to_env") as mock_save:
-            await my_chat_member_handler(update, context)
-            mock_save.assert_called_once_with("-10099887766")
+        with patch.dict(os.environ, {"OWNER_ID": "777000111"}):
+            with patch("handlers.commands.save_backup_chat_id_to_env") as mock_save:
+                await my_chat_member_handler(update, context)
+                mock_save.assert_called_once_with("-10099887766")
 
     async def test_group_messages_ignored_for_user_privacy(self):
         # 1. Document upload in group should be ignored

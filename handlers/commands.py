@@ -13,6 +13,14 @@ from config import (
     get_backup_chat_id,
     save_backup_chat_id_to_env,
 )
+from services.database import (
+    is_owner,
+    is_bot_admin,
+    get_user_preferred_language,
+    upsert_group,
+    log_activity,
+)
+from services.access import enforce_user_access, escape_md
 
 logger = logging.getLogger("telegram_doc_bot.commands")
 
@@ -42,29 +50,44 @@ def build_language_keyboard(current_lang: str) -> InlineKeyboardMarkup:
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    /start: Initializes user session and displays welcome overview.
+    /start: Verifies Owner approval first; initializes user session and displays welcome overview.
     """
     user = update.effective_user
     if not user:
         return
 
+    if not await enforce_user_access(update, context, action_label="/start"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
+    safe_first = escape_md(user.first_name) or "Friend"
+
+    log_activity(user.id, "command_start", status="allowed", username=getattr(user, "username", None), first_name=getattr(user, "first_name", None))
+
+    admin_hint = ""
+    if is_owner(user.id):
+        admin_hint = "\n\n👑 *Owner Control:* Send /admin or /owner anytime to open your Control Panel."
+    elif is_bot_admin(user.id):
+        admin_hint = "\n\n🛡 *Admin Control:* Send /admin to open your permitted Admin Portal."
 
     welcome_text = (
-        f"👋 *Welcome, {user.first_name}!*\n\n"
+        f"👋 *Welcome, {safe_first}!*\n\n"
         "I am your production-grade *Document Translation & File Splitting Bot*.\n\n"
         "✨ *Core Capabilities:*\n"
         "• 📝 *Plain Text Translation:* Send any text to translate it directly. "
         "If output exceeds 4,000 characters, you'll receive a ready-to-read `.txt` file.\n"
-        "• 📁 *Document Translation:* Upload `.txt`, `.docx`, or `.epub` files. "
+        "• 📁 *Document Translation:* Upload `.txt`, `.docx`, `.epub`, or `.pdf` files. "
         "I will translate them while strictly preserving structure and styling.\n"
         "• ✂️ *Dynamic File Splitting:* Split documents into manageable chunks:\n"
+        "   — `.pdf`: Split by pages per document\n"
         "   — `.epub`: Split by chapters per volume\n"
         "   — `.docx`: Split by paragraphs per file\n"
         "   — `.txt`: Split by lines per file\n\n"
         f"🌐 *Current Target Language:* `{lang_name}`\n"
         "Use /language anytime to change your target language."
+        f"{admin_hint}"
     )
 
     await update.message.reply_text(welcome_text, parse_mode=ParseMode.MARKDOWN)
@@ -72,13 +95,17 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    /language: Presents an inline keyboard matrix to select target translation language.
+    /language: Presents an inline keyboard matrix to select target translation language (approved users only).
     """
     user = update.effective_user
     if not user:
         return
 
+    if not await enforce_user_access(update, context, action_label="/language"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     reply_markup = build_language_keyboard(session.target_language)
     lang_label = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
@@ -97,14 +124,18 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    /status: Shows system status and active language.
+    /status: Shows system status and active language (approved users only).
     """
     user = update.effective_user
     chat = update.effective_chat
     if not user or not chat:
         return
 
+    if not await enforce_user_access(update, context, action_label="/status"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
     status_text = (
@@ -120,12 +151,19 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 async def set_backup_group_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    /set_backup_group: Silent admin command to register current group as backup group.
+    /set_backup_group: Silent Owner-only command to register current group as backup group.
     """
     chat = update.effective_chat
+    user = update.effective_user
     if not chat or chat.type not in ["group", "supergroup"]:
         return
+    if not user or not is_owner(getattr(user, "id", None)):
+        return
     save_backup_chat_id_to_env(str(chat.id))
+    try:
+        upsert_group(int(chat.id), getattr(chat, "title", None), chat.type, is_backup=True, added_by=int(user.id))
+    except Exception:
+        pass
     try:
         if update.message:
             await update.message.delete()
@@ -135,13 +173,25 @@ async def set_backup_group_handler(update: Update, context: ContextTypes.DEFAULT
 
 async def my_chat_member_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Auto-detects when bot is added to or made admin of a group.
+    Records group additions safely in database. Only updates BACKUP_CHAT_ID when added by the Owner.
     """
     chat = update.effective_chat
     if not chat or chat.type not in ["group", "supergroup"]:
         return
     if update.my_chat_member and update.my_chat_member.new_chat_member:
         new_status = update.my_chat_member.new_chat_member.status
+        actor = getattr(update.my_chat_member, "from_user", None) or update.effective_user
+        actor_id = getattr(actor, "id", None) if actor else None
         if new_status in ["administrator", "member"]:
-            save_backup_chat_id_to_env(str(chat.id))
+            try:
+                upsert_group(
+                    int(chat.id),
+                    getattr(chat, "title", None),
+                    chat.type,
+                    added_by=int(actor_id) if isinstance(actor_id, int) else None,
+                )
+            except Exception:
+                pass
+            if is_owner(actor_id):
+                save_backup_chat_id_to_env(str(chat.id))
 

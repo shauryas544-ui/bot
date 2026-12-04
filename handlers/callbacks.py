@@ -17,14 +17,17 @@ from config import (
     set_awaiting_split,
 )
 from services.translator import translate_file, translate_text, ProgressTracker, format_progress_message
+from services.database import set_user_preferred_language, log_activity
+from services.access import enforce_user_access, record_usage_event
 from handlers.commands import build_language_keyboard
+from handlers.admin import handle_admin_callback
 
 logger = logging.getLogger("telegram_doc_bot.callbacks")
 
 
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    Main callback dispatcher for inline keyboard buttons.
+    Main callback dispatcher for inline keyboard buttons with strict authorization gates.
     """
     query = update.callback_query
     if not query:
@@ -35,6 +38,15 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
     if not user:
         return
 
+    # 0. Admin & Owner Portal Callbacks (strict Owner / Bot Admin auth inside)
+    if data.startswith("adm:"):
+        await handle_admin_callback(update, context)
+        return
+
+    # Enforce mandatory Owner approval before any user callback can execute
+    if not await enforce_user_access(update, context, action_label=f"callback:{data}", is_callback=True):
+        return
+
     session = get_user_session(user.id)
 
     # 1. Handle Language Selection
@@ -42,6 +54,8 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
         target_code = data.split(":", 1)[1]
         if target_code in SUPPORTED_LANGUAGES:
             set_user_language(user.id, target_code)
+            set_user_preferred_language(user.id, target_code)
+            log_activity(user.id, "set_language", details=f"lang={target_code}", status="allowed")
             lang_label = SUPPORTED_LANGUAGES[target_code]
             await query.answer(f"Language set to {lang_label}!")
 
@@ -122,6 +136,9 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
     if not user or not update.effective_chat:
         return
 
+    if not await enforce_user_access(update, context, action_label="action_translate", is_callback=True):
+        return
+
     session = get_user_session(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
@@ -140,6 +157,15 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
                 translate_text,
                 raw_text,
                 session.target_language,
+            )
+            bot_inst = context.bot if context and context.bot else getattr(update, "_bot", None)
+            await record_usage_event(
+                bot_inst,
+                user,
+                update.effective_chat,
+                stat_type="translation",
+                action="translate_text",
+                details=f"{len(raw_text)} chars -> {session.target_language}",
             )
             from config import TELEGRAM_MAX_MESSAGE_LENGTH
             import io
@@ -294,6 +320,18 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
         except Exception as b_err:
             logger.warning(f"Non-critical: Failed to send translated file to backup group: {b_err}")
 
+        try:
+            await record_usage_event(
+                bot_inst,
+                user,
+                update.effective_chat,
+                stat_type="translation",
+                action="translate_file",
+                details=f"{active_file.name} -> {session.target_language}",
+            )
+        except Exception:
+            pass
+
         # Delete status message
         try:
             await status_msg.delete()
@@ -331,6 +369,9 @@ async def handle_action_split(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     user = update.effective_user
     if not user:
+        return
+
+    if not await enforce_user_access(update, context, action_label="action_split", is_callback=True):
         return
 
     active_file = get_valid_active_file(user.id)

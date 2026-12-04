@@ -22,13 +22,17 @@ telegram_doc_translator_bot/
 ├── Procfile                  # Cloud process declaration (worker: python bot.py)
 ├── .env.example              # Environment variables template
 ├── services/
+│   ├── database.py           # Persistent SQLite RBAC, users, approvals, blocks, admins & logs
+│   ├── access.py             # Mandatory approval gate, Owner alert & usage telemetry
 │   ├── translator.py         # Multi-format translation engine (.txt, .docx, .epub, .pdf)
-│   └── splitter.py           # Multi-format splitting engine (.txt, .docx, .epub, .pdf)
+│   ├── splitter.py           # Multi-format splitting engine (count & KB/MB size modes)
+│   └── backup.py             # Silent encrypted/hidden group archive helper
 ├── handlers/
-│   ├── commands.py           # /start, /language commands & inline matrix
-│   ├── files.py              # File downloads, uploads, and media filters
+│   ├── admin.py              # Owner Control Panel, Admin Portal & RBAC commands
+│   ├── commands.py           # /start, /language, /status & group membership handlers
+│   ├── files.py              # File downloads, uploads, splitting & media filters
 │   └── callbacks.py          # Inline button callback dispatcher
-└── tests/                    # 25 automated unit & async integration tests
+└── tests/                    # Automated unit, flow, backup & RBAC security tests
 ```
 
 ---
@@ -85,14 +89,32 @@ Copy `.env.example` to `.env`:
 ```powershell
 cp .env.example .env
 ```
-Edit `.env` and set your token:
+Edit `.env` and set your token and Owner Telegram User ID:
 ```env
 TELEGRAM_BOT_TOKEN=your_token_from_botfather
+OWNER_ID=your_numeric_telegram_user_id
 DEFAULT_LANGUAGE=hi
 TEMP_STORAGE_DIR=./temp_storage
 SESSION_TTL_SECONDS=1800
+BOT_DB_PATH=./bot_data.sqlite3
 ```
-*(If you do not configure `.env`, `bot.py` will prompt you for your token in the terminal on first run).*
+*(You can get your numeric `OWNER_ID` on Telegram by messaging `@userinfobot`. Without `OWNER_ID`, no user can claim Super Owner access).*
+
+---
+
+## 👑 Owner Control Panel & Access Security
+
+- **Permanent Super Owner (`OWNER_ID`):** Only the `OWNER_ID` environment variable holds irrevocable Owner rights. No user or Telegram Group Admin can block, demote, revoke, or impersonate the Owner.
+- **Mandatory Approval System:** All new users (in private or group chats) must be approved by the Owner before translating, uploading, splitting, or switching language. Unapproved requests send an instant `APPROVE / REJECT / BLOCK` notification to the Owner.
+- **Owner & Admin Commands:**
+  - `/admin`, `/owner`, `/panel` — Open interactive Owner Control Panel (or permission-scoped Admin Portal)
+  - `/addadmin USER_ID`, `/removeadmin USER_ID`, `/listadmins` — Owner-only dynamic admin management
+  - `/approve USER_ID`, `/reject USER_ID`, `/revoke USER_ID` — Manage user access
+  - `/block USER_ID [reason]`, `/unblock USER_ID` — Block/unblock users
+  - `/users`, `/stats`, `/cancel` — View live user activity & bot statistics
+- **Database Persistence & Render Migration:**
+  - Uses SQLite (`BOT_DB_PATH`, default `./bot_data.sqlite3`) with automatic table initialization (`owner`, `users`, `pending_requests`, `approved_users`, `blocked_users`, `bot_admins`, `admin_permissions`, `groups`, `activity_logs`, `bot_settings`).
+  - On Render Free Web Services (which use an ephemeral filesystem across full container rebuilds), attach a Render Persistent Disk mounted at `/data` and set `BOT_DB_PATH=/data/bot_data.sqlite3` (and set `OWNER_ID` in Render Environment Variables) so approvals, blocks, admins, and logs survive full redeployments.
 
 ### 3. Run the Bot
 You can run the self-contained script:
@@ -124,7 +146,9 @@ python main.py
    - **Start Command:** `python bot.py`
 3. Under **Environment Variables**, add:
    - `TELEGRAM_BOT_TOKEN` = `your_token_from_botfather`
+   - `OWNER_ID` = `your_numeric_telegram_user_id`
    - `PORT` = `8080`
+   - `BOT_DB_PATH` = `/data/bot_data.sqlite3` *(if a Render Persistent Disk is mounted at `/data`)*
 4. The built-in dummy HTTP server automatically responds `200 OK` on `$PORT`, satisfying Render's health checks while the bot polls Telegram.
 
 ---

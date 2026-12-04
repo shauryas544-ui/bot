@@ -85,4 +85,8 @@ $RECYCLE.BIN/
 *.log
 bot.log
 *.sqlite
-*.sqlite3
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm

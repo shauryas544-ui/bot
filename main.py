@@ -32,16 +32,35 @@ from telegram.ext import (
 from config import (
     BOT_TOKEN,
     THREAD_POOL,
+    get_owner_id,
     mask_token,
+    redact_sensitive_text,
     is_valid_token_format,
     cleanup_expired_temp_files,
     start_health_server,
     verify_telegram_token,
 )
+from services.database import init_db
 from handlers.commands import (
     start_handler,
     language_handler,
     status_handler,
+    set_backup_group_handler,
+    my_chat_member_handler,
+)
+from handlers.admin import (
+    admin_panel_handler,
+    addadmin_handler,
+    removeadmin_handler,
+    listadmins_handler,
+    approve_command_handler,
+    reject_command_handler,
+    revoke_command_handler,
+    block_command_handler,
+    unblock_command_handler,
+    stats_command_handler,
+    users_command_handler,
+    cancel_admin_action_handler,
 )
 from handlers.callbacks import callback_query_handler
 from handlers.files import (
@@ -98,10 +117,8 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning(f"Telegram BadRequest encountered: {err}")
         return
 
-    # Redact token from error string if present in any message or URL
-    error_str = str(err)
-    if BOT_TOKEN and BOT_TOKEN in error_str:
-        error_str = error_str.replace(BOT_TOKEN, mask_token(BOT_TOKEN))
+    # Redact token, Owner ID, and secrets from error string if present
+    error_str = redact_sensitive_text(str(err))
 
     logger.error(f"Exception occurred while handling an update: {error_str}", exc_info=err)
     if isinstance(update, Update) and update.effective_chat:
@@ -135,6 +152,14 @@ def create_application():
             "Verification with Telegram API will occur during startup."
         )
 
+    # Initialize persistent access control database before registering handlers
+    init_db()
+    if get_owner_id() is None:
+        logger.warning(
+            "OWNER_ID environment variable is not set! Set OWNER_ID=<your_telegram_user_id> "
+            "to enable the Permanent Super Owner Control Panel and approval notifications."
+        )
+
     # Instantiate Application using python-telegram-bot v20+ async builder
     application = ApplicationBuilder().token(BOT_TOKEN).build()
 
@@ -142,6 +167,24 @@ def create_application():
     application.add_handler(CommandHandler("start", start_handler))
     application.add_handler(CommandHandler("language", language_handler))
     application.add_handler(CommandHandler("status", status_handler))
+    application.add_handler(CommandHandler("admin", admin_panel_handler))
+    application.add_handler(CommandHandler("owner", admin_panel_handler))
+    application.add_handler(CommandHandler("panel", admin_panel_handler))
+    application.add_handler(CommandHandler("addadmin", addadmin_handler))
+    application.add_handler(CommandHandler("removeadmin", removeadmin_handler))
+    application.add_handler(CommandHandler("listadmins", listadmins_handler))
+    application.add_handler(CommandHandler("approve", approve_command_handler))
+    application.add_handler(CommandHandler("reject", reject_command_handler))
+    application.add_handler(CommandHandler("revoke", revoke_command_handler))
+    application.add_handler(CommandHandler("block", block_command_handler))
+    application.add_handler(CommandHandler("unblock", unblock_command_handler))
+    application.add_handler(CommandHandler("stats", stats_command_handler))
+    application.add_handler(CommandHandler("users", users_command_handler))
+    application.add_handler(CommandHandler("cancel", cancel_admin_action_handler))
+    application.add_handler(CommandHandler("set_backup_group", set_backup_group_handler))
+
+    # 1b. Group Membership Handler
+    application.add_handler(ChatMemberHandler(my_chat_member_handler, ChatMemberHandler.MY_CHAT_MEMBER))
 
     # 2. Inline Keyboard Callback Queries
     application.add_handler(CallbackQueryHandler(callback_query_handler))

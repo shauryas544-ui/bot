@@ -28,12 +28,28 @@ from handlers.files import (
 
 class TestBotFlows(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from services.database import set_db_path_for_tests, approve_user, set_user_preferred_language
+        self.owner_id = 999999001
         self.user_id = 12345
+        os.environ["OWNER_ID"] = str(self.owner_id)
+        self.test_db = os.path.join(TEMP_DIR, f"test_flows_{int(time.time() * 1000)}.sqlite3")
+        set_db_path_for_tests(self.test_db)
+        approve_user(self.user_id, self.owner_id, username="alice_test", first_name="Alice")
+        set_user_preferred_language(self.user_id, "hi")
         clear_active_file(self.user_id, remove_file=True)
         set_user_language(self.user_id, "hi")
 
     def tearDown(self):
+        from services.database import set_db_path_for_tests
         clear_active_file(self.user_id, remove_file=True)
+        set_db_path_for_tests(None)
+        for ext in ("", "-wal", "-shm"):
+            p = self.test_db + ext
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
     async def test_start_command(self):
         update = MagicMock()
@@ -165,6 +181,11 @@ class TestBotFlows(unittest.IsolatedAsyncioTestCase):
 
     async def test_unsupported_media_handler(self):
         update = MagicMock()
+        update.effective_user.id = self.user_id
+        update.effective_user.username = "alice_test"
+        update.effective_user.first_name = "Alice"
+        update.effective_chat.type = "private"
+        update.effective_chat.id = self.user_id
         update.message.reply_text = AsyncMock()
         context = MagicMock()
 

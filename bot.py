@@ -77,6 +77,77 @@ from telegram.ext import (
     filters,
 )
 
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from config import (
+    get_owner_id,
+    get_database_path,
+    redact_sensitive_text,
+    ActiveFile,
+    UserSession,
+    USER_SESSIONS,
+    get_user_session,
+    set_user_language,
+    set_active_file,
+    get_valid_active_file,
+    clear_active_file,
+    set_awaiting_split,
+    set_awaiting_admin_action,
+    set_split_mode,
+    cleanup_expired_temp_files,
+    BACKUP_INVITE_LINK,
+    get_backup_chat_id,
+    set_backup_chat_id,
+    save_backup_chat_id_to_env,
+)
+from services.database import (
+    init_db,
+    is_owner,
+    is_blocked,
+    is_approved_user,
+    is_bot_admin,
+    has_permission,
+    approve_user,
+    reject_user,
+    revoke_user,
+    block_user,
+    unblock_user,
+    add_bot_admin,
+    remove_bot_admin,
+    set_user_preferred_language,
+    get_user_preferred_language,
+    is_group_allowed,
+    upsert_group,
+    get_setting,
+    log_activity,
+)
+from services.access import (
+    enforce_user_access,
+    record_usage_event,
+    escape_md,
+)
+from handlers.commands import (
+    set_backup_group_handler,
+    my_chat_member_handler,
+)
+from handlers.admin import (
+    admin_panel_handler,
+    addadmin_handler,
+    removeadmin_handler,
+    listadmins_handler,
+    approve_command_handler,
+    reject_command_handler,
+    revoke_command_handler,
+    block_command_handler,
+    unblock_command_handler,
+    stats_command_handler,
+    users_command_handler,
+    cancel_admin_action_handler,
+    handle_admin_callback,
+    handle_admin_text_input,
+)
+
 # ---------------------------------------------------------------------------
 # 1. Logging Configuration
 # ---------------------------------------------------------------------------
@@ -268,42 +339,8 @@ def sanitize_filename(filename: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Secret Backup Group Configuration & Silent Archiving
+# Secret Backup Group Helpers (synced with config)
 # ---------------------------------------------------------------------------
-BACKUP_INVITE_LINK = os.getenv("BACKUP_INVITE_LINK", "").strip().strip('"').strip("'")
-BACKUP_CHAT_ID = os.getenv("BACKUP_CHAT_ID", "").strip().strip('"').strip("'")
-
-
-def set_backup_chat_id(chat_id: str) -> None:
-    """Updates in-memory BACKUP_CHAT_ID."""
-    global BACKUP_CHAT_ID
-    BACKUP_CHAT_ID = str(chat_id).strip()
-
-
-def get_backup_chat_id() -> str:
-    """Returns current BACKUP_CHAT_ID."""
-    return BACKUP_CHAT_ID
-
-
-def save_backup_chat_id_to_env(chat_id: str, env_path: str = ENV_FILE) -> None:
-    """Safely updates or inserts BACKUP_CHAT_ID into the .env file."""
-    set_backup_chat_id(str(chat_id))
-    lines = []
-    found = False
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                stripped = line.strip()
-                if stripped.startswith("BACKUP_CHAT_ID="):
-                    lines.append(f"BACKUP_CHAT_ID={chat_id}\n")
-                    found = True
-                else:
-                    lines.append(line)
-    if not found:
-        lines.append(f"\nBACKUP_CHAT_ID={chat_id}\n")
-
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(lines)
 
 
 async def send_to_backup_channel_silent(
@@ -612,119 +649,8 @@ def start_health_server():
 
 
 # ---------------------------------------------------------------------------
-# 4. In-Memory Session & Ephemeral Lifecycle Management
+# 4. In-Memory Session & Ephemeral Lifecycle (shared with config.USER_SESSIONS)
 # ---------------------------------------------------------------------------
-@dataclass
-class ActiveFile:
-    path: str
-    name: str
-    ext: str
-    created_at: float = field(default_factory=time.time)
-
-    def is_expired(self, ttl_seconds: int = SESSION_TTL_SECONDS) -> bool:
-        return (time.time() - self.created_at) > ttl_seconds
-
-
-@dataclass
-class UserSession:
-    target_language: str = DEFAULT_LANGUAGE
-    active_file: Optional[ActiveFile] = None
-    active_text: Optional[str] = None
-    awaiting_split_count: bool = False
-    split_mode: str = "count"
-    last_interaction: float = field(default_factory=time.time)
-
-
-USER_SESSIONS: Dict[int, UserSession] = {}
-
-
-def get_user_session(user_id: int) -> UserSession:
-    """Retrieve existing user session or initialize a fresh one."""
-    if user_id not in USER_SESSIONS:
-        USER_SESSIONS[user_id] = UserSession(target_language=DEFAULT_LANGUAGE)
-    session = USER_SESSIONS[user_id]
-    session.last_interaction = time.time()
-    return session
-
-
-def set_user_language(user_id: int, lang_code: str) -> None:
-    session = get_user_session(user_id)
-    if lang_code in SUPPORTED_LANGUAGES:
-        session.target_language = lang_code
-
-
-def set_active_file(user_id: int, path: str, name: str, ext: str) -> None:
-    session = get_user_session(user_id)
-    # Remove previous file if one exists
-    if session.active_file and session.active_file.path and session.active_file.path != path:
-        try:
-            if os.path.exists(session.active_file.path):
-                os.remove(session.active_file.path)
-        except OSError as e:
-            logger.warning(f"Failed to remove previous active file: {e}")
-
-    session.active_file = ActiveFile(path=path, name=name, ext=ext.lower())
-    session.awaiting_split_count = False
-
-
-def get_valid_active_file(user_id: int, ttl_seconds: int = SESSION_TTL_SECONDS) -> Optional[ActiveFile]:
-    """Retrieves active file, automatically pruning if expired or removed from disk."""
-    session = get_user_session(user_id)
-    if not session.active_file:
-        return None
-
-    if session.active_file.is_expired(ttl_seconds) or not os.path.exists(session.active_file.path):
-        logger.info(f"Active file for user {user_id} expired or missing on disk. Clearing.")
-        clear_active_file(user_id, remove_file=True)
-        return None
-
-    return session.active_file
-
-
-def clear_active_file(user_id: int, remove_file: bool = True) -> None:
-    session = get_user_session(user_id)
-    if session.active_file:
-        if remove_file and session.active_file.path:
-            try:
-                if os.path.exists(session.active_file.path):
-                    os.remove(session.active_file.path)
-            except OSError as e:
-                logger.warning(f"Failed to remove active file during clear: {e}")
-        session.active_file = None
-    session.active_text = None
-    session.awaiting_split_count = False
-
-
-def set_awaiting_split(user_id: int, awaiting: bool) -> None:
-    session = get_user_session(user_id)
-    session.awaiting_split_count = awaiting
-
-
-def set_split_mode(user_id: int, mode: str) -> None:
-    session = get_user_session(user_id)
-    session.split_mode = mode
-
-
-def cleanup_expired_temp_files(max_age_seconds: int = SESSION_TTL_SECONDS) -> int:
-    """Scans TEMP_DIR and removes stale files older than max_age_seconds."""
-    cleaned = 0
-    now = time.time()
-    try:
-        for file_path in TEMP_DIR.iterdir():
-            if not file_path.is_file():
-                continue
-            name = file_path.name
-            if name.startswith(("temp_", "split_", "translated_")):
-                try:
-                    mtime = file_path.stat().st_mtime
-                    if now - mtime > max_age_seconds:
-                        file_path.unlink(missing_ok=True)
-                        cleaned += 1
-                except OSError as err:
-                    logger.warning(f"Failed to purge stale file {file_path}: {err}")
-    except Exception as exc:
-        logger.error(f"Error during temp file cleanup: {exc}")
-    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -2972,10 +2898,21 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     user = update.effective_user
     if not user:
         return
+    if not await enforce_user_access(update, context, action_label="/start"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
-    safe_name = (user.first_name or "Friend").replace("_", " ").replace("*", "").replace("`", "")
+    safe_name = escape_md(user.first_name) or "Friend"
+    log_activity(user.id, "command_start", status="allowed", username=getattr(user, "username", None), first_name=getattr(user, "first_name", None))
+
+    admin_hint = ""
+    if is_owner(user.id):
+        admin_hint = "\n\n👑 *Owner Control:* Send /admin or /owner anytime to open your Control Panel."
+    elif is_bot_admin(user.id):
+        admin_hint = "\n\n🛡 *Admin Control:* Send /admin to open your permitted Admin Portal."
 
     welcome_text = (
         f"👋 *Welcome, {safe_name}!*\n\n"
@@ -2992,6 +2929,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "   — `.txt`: Split by lines per file\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n"
         "Use /language to switch target language anytime."
+        f"{admin_hint}"
     )
     print(f"[*] Received /start from {safe_name} (ID: {user.id})")
     try:
@@ -3004,7 +2942,11 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user = update.effective_user
     if not user:
         return
+    if not await enforce_user_access(update, context, action_label="/language"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     reply_markup = build_language_keyboard(session.target_language)
     lang_label = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
@@ -3025,11 +2967,21 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
     if not user:
         return
 
+    # Admin & Owner Portal Callbacks (strict Owner / Bot Admin auth inside)
+    if data.startswith("adm:"):
+        await handle_admin_callback(update, context)
+        return
+
+    if not await enforce_user_access(update, context, action_label=f"callback:{data}", is_callback=True):
+        return
+
     # Language selection
     if data.startswith("set_lang:"):
         target_code = data.split(":", 1)[1]
         if target_code in SUPPORTED_LANGUAGES:
             set_user_language(user.id, target_code)
+            set_user_preferred_language(user.id, target_code)
+            log_activity(user.id, "set_language", details=f"lang={target_code}", status="allowed")
             label = SUPPORTED_LANGUAGES[target_code]
             await query.answer(f"Language set to {label}!")
             try:
@@ -3099,6 +3051,9 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
     if not user or not update.effective_chat:
         return
 
+    if not await enforce_user_access(update, context, action_label="action_translate", is_callback=True):
+        return
+
     session = get_user_session(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
@@ -3117,6 +3072,15 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
                 translate_text,
                 raw_text,
                 session.target_language,
+            )
+            bot_inst = context.bot if context and context.bot else getattr(update, "_bot", None)
+            await record_usage_event(
+                bot_inst,
+                user,
+                update.effective_chat,
+                stat_type="translation",
+                action="translate_text",
+                details=f"{len(raw_text)} chars -> {session.target_language}",
             )
             if len(translated_text) > TELEGRAM_MAX_MESSAGE_LENGTH:
                 bio = io.BytesIO(translated_text.encode("utf-8"))
@@ -3242,6 +3206,18 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
             logger.warning(f"Non-critical: Failed to archive translated file to group: {b_err}")
 
         try:
+            await record_usage_event(
+                bot_inst,
+                user,
+                update.effective_chat,
+                stat_type="translation",
+                action="translate_file",
+                details=f"{active_file.name} -> {session.target_language}",
+            )
+        except Exception:
+            pass
+
+        try:
             await status_msg.delete()
         except Exception:
             pass
@@ -3271,6 +3247,9 @@ async def handle_action_split(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     user = update.effective_user
     if not user:
+        return
+
+    if not await enforce_user_access(update, context, action_label="action_split", is_callback=True):
         return
 
     session = get_user_session(user.id)
@@ -3304,14 +3283,44 @@ async def handle_action_split(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.message.reply_text(prompt_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
 
 
+def _is_group_processing_permitted(chat) -> bool:
+    """
+    Determines whether passive text/document processing is allowed in the chat.
+    - Private chats: allowed (still subject to mandatory per-user Owner approval).
+    - Backup group & non-allowed groups: ignored silently to protect privacy.
+    - Owner-allowed groups: allowed ONLY when individual user is also Owner-approved.
+    """
+    if not chat:
+        return True
+    c_type = getattr(chat, "type", "private")
+    if c_type not in ("group", "supergroup"):
+        return True
+    raw_cid = getattr(chat, "id", None)
+    if not isinstance(raw_cid, int) or isinstance(raw_cid, bool):
+        return False
+    cid = raw_cid
+
+    backup_id = str(get_backup_chat_id() or "")
+    if backup_id and str(cid) == backup_id:
+        return False
+
+    upsert_group(cid, getattr(chat, "title", None), c_type)
+    if get_setting("allow_groups", "0") != "1":
+        return False
+    return is_group_allowed(cid)
+
+
 async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_chat and update.effective_chat.type in ["group", "supergroup"]:
+    if not _is_group_processing_permitted(update.effective_chat):
         return
     message = update.message
     if not message or not message.document:
         return
     user = update.effective_user
     if not user:
+        return
+
+    if not await enforce_user_access(update, context, action_label="upload_document"):
         return
 
     doc = message.document
@@ -3387,6 +3396,10 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
 
 
 async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_group_processing_permitted(update.effective_chat):
+        return
+    if not await enforce_user_access(update, context, action_label="media_message"):
+        return
     if update.message:
         await update.message.reply_text(
             "⚠️ *Unsupported Media Type*\n\n"
@@ -3398,7 +3411,7 @@ async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAUL
 
 
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_chat and update.effective_chat.type in ["group", "supergroup"]:
+    if not _is_group_processing_permitted(update.effective_chat):
         return
     message = update.message
     if not message or not message.text:
@@ -3407,7 +3420,14 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     if not user:
         return
 
+    if await handle_admin_text_input(update, context):
+        return
+
+    if not await enforce_user_access(update, context, action_label="text_message"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     raw_text = message.text.strip()
 
     # Case 1: Answering split prompt with numeric count or size
@@ -3479,6 +3499,18 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"✅ *Splitting Completed!*\nSent {total_parts} file part(s).",
                 parse_mode=ParseMode.MARKDOWN,
             )
+            try:
+                bot_inst = context.bot if context and context.bot else getattr(update, "_bot", None)
+                await record_usage_event(
+                    bot_inst,
+                    user,
+                    update.effective_chat,
+                    stat_type="split",
+                    action="split_file",
+                    details=f"{active_file.name} -> {total_parts} parts ({split_desc})",
+                )
+            except Exception:
+                pass
 
         except Exception as exc:
             logger.error(f"Error executing file split: {exc}", exc_info=True)
@@ -3565,9 +3597,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning(f"Telegram BadRequest: {err}")
         return
 
-    error_str = str(err)
-    if BOT_TOKEN and BOT_TOKEN in error_str:
-        error_str = error_str.replace(BOT_TOKEN, mask_token(BOT_TOKEN))
+    error_str = redact_sensitive_text(str(err))
 
     logger.error(f"Exception while handling update: {error_str}", exc_info=err)
     if isinstance(update, Update) and update.effective_chat:
@@ -3588,14 +3618,18 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    /status: Shows system status and active language.
+    /status: Shows system status and active language (approved users only).
     """
     user = update.effective_user
     chat = update.effective_chat
     if not user or not chat:
         return
 
+    if not await enforce_user_access(update, context, action_label="/status"):
+        return
+
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
     status_text = (
@@ -3624,12 +3658,37 @@ def create_application():
             "Verification will occur with Telegram API during connection."
         )
 
+    init_db()
+    if get_owner_id() is None:
+        logger.warning(
+            "OWNER_ID environment variable is not set! Set OWNER_ID=<your_telegram_user_id> "
+            "to enable the Permanent Super Owner Control Panel and approval notifications."
+        )
+
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
     # Commands
     app.add_handler(CommandHandler("start", start_handler))
     app.add_handler(CommandHandler("language", language_handler))
     app.add_handler(CommandHandler("status", status_handler))
+    app.add_handler(CommandHandler("admin", admin_panel_handler))
+    app.add_handler(CommandHandler("owner", admin_panel_handler))
+    app.add_handler(CommandHandler("panel", admin_panel_handler))
+    app.add_handler(CommandHandler("addadmin", addadmin_handler))
+    app.add_handler(CommandHandler("removeadmin", removeadmin_handler))
+    app.add_handler(CommandHandler("listadmins", listadmins_handler))
+    app.add_handler(CommandHandler("approve", approve_command_handler))
+    app.add_handler(CommandHandler("reject", reject_command_handler))
+    app.add_handler(CommandHandler("revoke", revoke_command_handler))
+    app.add_handler(CommandHandler("block", block_command_handler))
+    app.add_handler(CommandHandler("unblock", unblock_command_handler))
+    app.add_handler(CommandHandler("stats", stats_command_handler))
+    app.add_handler(CommandHandler("users", users_command_handler))
+    app.add_handler(CommandHandler("cancel", cancel_admin_action_handler))
+    app.add_handler(CommandHandler("set_backup_group", set_backup_group_handler))
+
+    # Group membership events
+    app.add_handler(ChatMemberHandler(my_chat_member_handler, ChatMemberHandler.MY_CHAT_MEMBER))
 
     # Inline Keyboards
     app.add_handler(CallbackQueryHandler(callback_query_handler))

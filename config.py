@@ -175,6 +175,57 @@ THREAD_POOL = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="do
 # Default translation target language
 DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "hi").strip().lower()
 
+# Permanent Super Owner Telegram User ID (set via OWNER_ID environment variable)
+def get_owner_id() -> Optional[int]:
+    """
+    Returns the Permanent Super Owner Telegram User ID from OWNER_ID env var.
+    Only this ID has irrevocable Super Owner authority. Never derived from group roles.
+    """
+    raw = os.getenv("OWNER_ID", "").strip().strip('"').strip("'")
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        logger.warning("Invalid OWNER_ID environment variable value; must be a numeric Telegram User ID.")
+        return None
+
+
+def get_database_path() -> Path:
+    """Resolves persistent SQLite database file path from BOT_DB_PATH or DATABASE_PATH."""
+    raw = (
+        os.getenv("BOT_DB_PATH")
+        or os.getenv("DATABASE_PATH")
+        or ""
+    ).strip().strip('"').strip("'")
+    if not raw:
+        return (BASE_DIR / "bot_data.sqlite3").resolve()
+    p = Path(raw)
+    if not p.is_absolute():
+        p = (BASE_DIR / p).resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Scrubs tokens, Owner ID, and secret backup identifiers before logging/sending errors."""
+    if not text:
+        return ""
+    out = str(text)
+    if BOT_TOKEN and BOT_TOKEN in out:
+        out = out.replace(BOT_TOKEN, mask_token(BOT_TOKEN))
+    owner_id = get_owner_id()
+    if owner_id is not None:
+        owner_str = str(owner_id)
+        if owner_str in out:
+            out = out.replace(owner_str, "<OWNER_ID>")
+    if BACKUP_CHAT_ID and BACKUP_CHAT_ID in out:
+        out = out.replace(BACKUP_CHAT_ID, "<BACKUP_CHAT>")
+    if BACKUP_INVITE_LINK and BACKUP_INVITE_LINK in out:
+        out = out.replace(BACKUP_INVITE_LINK, "<BACKUP_LINK>")
+    return out
+
 # Supported languages mapping (Code -> Label + Flag)
 SUPPORTED_LANGUAGES: Dict[str, str] = {
     "hi": "Hindi 🇮🇳",
@@ -265,6 +316,7 @@ class UserSession:
     active_text: Optional[str] = None
     awaiting_split_count: bool = False
     split_mode: str = "count"
+    awaiting_admin_action: Optional[str] = None
     last_interaction: float = field(default_factory=time.time)
 
 
@@ -342,6 +394,12 @@ def set_awaiting_split(user_id: int, awaiting: bool) -> None:
     """Update awaiting_split_count state flag."""
     session = get_user_session(user_id)
     session.awaiting_split_count = awaiting
+
+
+def set_awaiting_admin_action(user_id: int, action: Optional[str]) -> None:
+    """Set or clear pending interactive Owner/Admin prompt action."""
+    session = get_user_session(user_id)
+    session.awaiting_admin_action = action
 
 
 def set_split_mode(user_id: int, mode: str) -> None:
