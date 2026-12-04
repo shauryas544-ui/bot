@@ -6,7 +6,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, get_database_path, get_owner_id, get_backup_chat_id
+from config import (
+    DEFAULT_LANGUAGE,
+    SUPPORTED_LANGUAGES,
+    get_database_path,
+    get_owner_id,
+    get_owner_contact,
+    get_backup_chat_id,
+)
 
 logger = logging.getLogger("telegram_doc_bot.database")
 
@@ -204,6 +211,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                     "notify_owner_on_request": "1",
                     "notify_owner_on_usage": "0",
                     "allow_groups": "0",
+                    "owner_contact": get_owner_contact(),
                 }
                 for k, v in defaults.items():
                     conn.execute(

@@ -6,8 +6,12 @@ from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config import (
+    DEFAULT_OWNER_CONTACT,
     SUPPORTED_LANGUAGES,
+    format_markdown_contact,
+    get_owner_contact,
     get_user_session,
+    normalize_owner_contact,
     set_awaiting_admin_action,
     clear_active_file,
     get_backup_chat_id,
@@ -688,10 +692,15 @@ def _render_settings_view() -> tuple:
     req_alert = get_setting("notify_owner_on_request", "1") == "1"
     use_alert = get_setting("notify_owner_on_usage", "0") == "1"
     allow_grps = get_setting("allow_groups", "0") == "1"
+    owner_contact = normalize_owner_contact(
+        get_setting("owner_contact", "") or get_owner_contact() or DEFAULT_OWNER_CONTACT
+    )
+    contact_md = format_markdown_contact(owner_contact)
 
     text = (
         "⚙️ *Bot Settings (Owner-Only)*\n\n"
         f"• 🌐 *Default Language:* `{lang_label}`\n"
+        f"• 📩 *Owner Contact:* {contact_md}\n"
         f"• 🛠 *Maintenance Mode:* `{'ON' if maint else 'OFF'}`\n"
         f"• 🔔 *New Request Alerts:* `{'ON' if req_alert else 'OFF'}`\n"
         f"• 📡 *Live Usage Alerts:* `{'ON' if use_alert else 'OFF'}`\n"
@@ -703,6 +712,7 @@ def _render_settings_view() -> tuple:
         [InlineKeyboardButton(f"🔔 Request Alerts: {'ON' if req_alert else 'OFF'}", callback_data="adm:set_tgl:notify_owner_on_request")],
         [InlineKeyboardButton(f"📡 Usage Alerts: {'ON' if use_alert else 'OFF'}", callback_data="adm:set_tgl:notify_owner_on_usage")],
         [InlineKeyboardButton(f"🏘 Allow Enabled Groups: {'ON' if allow_grps else 'OFF'}", callback_data="adm:set_tgl:allow_groups")],
+        [InlineKeyboardButton(f"📩 Owner Contact ({owner_contact})", callback_data="adm:prompt:set_contact")],
         [InlineKeyboardButton(f"🌐 Default Language ({def_lang})", callback_data="adm:deflang_menu")],
         [InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="adm:home")],
     ]
@@ -1010,6 +1020,7 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
             "unblock": is_owner(actor_id) or has_permission(actor_id, "can_block_users"),
             "addadmin": is_owner(actor_id),
             "removeadmin": is_owner(actor_id),
+            "set_contact": is_owner(actor_id),
         }
         if not perm_map.get(prompt_kind, False):
             await query.answer("⛔ Permission denied.", show_alert=True)
@@ -1025,6 +1036,7 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
             "unblock": "🔓 *Unblock User*\nSend the Telegram *User ID* to unblock (or /cancel):",
             "addadmin": "🛡 *Add Bot Administrator*\nSend the Telegram *User ID* to promote to Admin (or /cancel):",
             "removeadmin": "🗑 *Remove Bot Administrator*\nSend the Admin's Telegram *User ID* to demote (or /cancel):",
+            "set_contact": "📩 *Set Owner Contact Username*\nSend the public Telegram contact username (e.g. `@Dragonsupreme`) or /cancel:",
         }
         cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel Prompt", callback_data="adm:home")]])
         if query.message:
@@ -1059,6 +1071,28 @@ async def handle_admin_text_input(update: Update, context: ContextTypes.DEFAULT_
         return False
 
     raw = msg.text.strip()
+    if action == "set_contact":
+        if not is_owner(uid):
+            set_awaiting_admin_action(uid, None)
+            await msg.reply_text("⛔ Owner-Only: Only the Super Owner can change contact username.")
+            return True
+        contact_val = raw.strip()
+        if not contact_val or len(contact_val) > 64 or any(ch.isspace() for ch in contact_val):
+            await msg.reply_text(
+                "⚠️ Invalid contact username. Send e.g. `@Dragonsupreme` or /cancel.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return True
+        normalized = normalize_owner_contact(contact_val)
+        set_awaiting_admin_action(uid, None)
+        set_setting("owner_contact", normalized, uid)
+        await msg.reply_text(
+            f"✅ Owner contact updated to {format_markdown_contact(normalized)}.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ Back to Settings", callback_data="adm:settings")]]),
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return True
+
     tokens = raw.split(None, 1)
     try:
         target_uid = int(tokens[0].lstrip("@"))

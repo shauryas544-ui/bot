@@ -174,6 +174,36 @@ THREAD_POOL = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="do
 
 # Default translation target language
 DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "hi").strip().lower()
+DEFAULT_OWNER_CONTACT = "@Dragonsupreme"
+
+
+def normalize_owner_contact(raw: Optional[str]) -> str:
+    """Normalizes the public Owner contact handle/URL (defaults to @Dragonsupreme)."""
+    val = (raw or "").strip().strip('"').strip("'").strip()
+    if not val:
+        return DEFAULT_OWNER_CONTACT
+    if val.startswith(("http://", "https://", "@")):
+        return val
+    return f"@{val.lstrip('@')}"
+
+
+def format_markdown_contact(contact: str) -> str:
+    """Escapes Telegram Markdown v1 metacharacters inside a contact handle while keeping underscores visible."""
+    cleaned = contact.replace("\\", "")
+    for ch in ("*", "_", "`", "["):
+        cleaned = cleaned.replace(ch, f"\\{ch}")
+    return cleaned
+
+
+def get_owner_contact() -> str:
+    """
+    Returns the public Owner support/contact username shown to unapproved/blocked users
+    instead of exposing numeric Telegram IDs (defaults to @Dragonsupreme).
+    """
+    raw = os.getenv("OWNER_CONTACT", "").strip().strip('"').strip("'").strip()
+    if "=" in raw and raw.upper().startswith("OWNER_CONTACT="):
+        raw = raw.split("=", 1)[1].strip()
+    return normalize_owner_contact(raw)
 
 # Permanent Super Owner Telegram User ID (set via OWNER_ID environment variable)
 def get_owner_id() -> Optional[int]:

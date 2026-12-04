@@ -88,7 +88,9 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
         self.group_admin_uid = 3000001
         self.trusted_admin_uid = 4000001
         self._orig_owner_env = os.environ.get("OWNER_ID")
+        self._orig_contact_env = os.environ.get("OWNER_CONTACT")
         os.environ["OWNER_ID"] = str(self.owner_id)
+        os.environ.pop("OWNER_CONTACT", None)
 
         self.db_path = os.path.join(TEMP_DIR, f"test_rbac_{int(time.time() * 1000)}_{id(self)}.sqlite3")
         set_db_path_for_tests(self.db_path)
@@ -106,6 +108,10 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("OWNER_ID", None)
         else:
             os.environ["OWNER_ID"] = self._orig_owner_env
+        if self._orig_contact_env is None:
+            os.environ.pop("OWNER_CONTACT", None)
+        else:
+            os.environ["OWNER_CONTACT"] = self._orig_contact_env
         for ext in ("", "-wal", "-shm"):
             p = self.db_path + ext
             if os.path.exists(p):
@@ -129,11 +135,14 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
             await text_message_handler(update, context)
             mock_trans.assert_not_called()
 
-        # User sees approval required notice; not accepted into session
+        # User sees approval required notice with @Dragonsupreme contact (no raw User IDs exposed)
         update.message.reply_text.assert_awaited()
         denied_msg = update.message.reply_text.call_args[0][0]
         self.assertIn("Approval Required", denied_msg)
+        self.assertIn("@Dragonsupreme", denied_msg)
         self.assertNotIn(str(self.owner_id), denied_msg)  # Never expose Owner ID!
+        self.assertNotIn(str(self.user_a), denied_msg)
+        self.assertNotIn("Your Telegram User ID", denied_msg)
 
         # Owner received 1 notification with user details and APPROVE / REJECT inline buttons
         self.bot_mock.send_message.assert_awaited_once()
@@ -440,7 +449,10 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
         upd_u.effective_message = upd_u.message
 
         await start_handler(upd_u, ctx)
-        self.assertIn("blocked", upd_u.message.reply_text.call_args[0][0].lower())
+        blocked_msg = upd_u.message.reply_text.call_args[0][0]
+        self.assertIn("blocked", blocked_msg.lower())
+        self.assertIn("@Dragonsupreme", blocked_msg)
+        self.assertNotIn(str(self.user_a), blocked_msg)
         # Blocked user must NOT generate a pending request
         self.assertEqual(len(list_pending_requests()), 0)
 
@@ -556,6 +568,53 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
         await text_message_handler(upd_prompt, ctx)
         self.assertTrue(is_blocked(self.user_a))
         self.assertIsNone(config.get_user_session(self.owner_id).awaiting_admin_action)
+
+    # 14. Owner can inspect & customize Owner Contact username; non-owners cannot
+    async def test_14_owner_contact_setting_and_permissions(self):
+        add_bot_admin(self.trusted_admin_uid, self.owner_id)
+        ctx = MagicMock()
+        ctx.bot = self.bot_mock
+
+        # Sub-admin must be denied changing owner contact
+        cb_sub = MagicMock()
+        cb_sub.effective_user = _make_user(self.trusted_admin_uid)
+        cb_sub.effective_chat = _make_private_chat(self.trusted_admin_uid)
+        cb_sub.callback_query.data = "adm:prompt:set_contact"
+        cb_sub.callback_query.answer = AsyncMock()
+        await callback_query_handler(cb_sub, ctx)
+        self.assertIn("Permission denied", cb_sub.callback_query.answer.call_args[0][0])
+
+        # Owner updates contact username via settings prompt (including underscore safety)
+        cb_own = MagicMock()
+        cb_own.effective_user = _make_user(self.owner_id)
+        cb_own.effective_chat = _make_private_chat(self.owner_id)
+        cb_own.callback_query.data = "adm:prompt:set_contact"
+        cb_own.callback_query.answer = AsyncMock()
+        cb_own.callback_query.message = MagicMock()
+        cb_own.callback_query.message.reply_text = AsyncMock()
+        await callback_query_handler(cb_own, ctx)
+        self.assertEqual(config.get_user_session(self.owner_id).awaiting_admin_action, "set_contact")
+
+        upd_set = MagicMock()
+        upd_set.effective_user = cb_own.effective_user
+        upd_set.effective_chat = cb_own.effective_chat
+        upd_set.message.text = "Dragon_support"
+        upd_set.message.reply_text = AsyncMock()
+        upd_set.effective_message = upd_set.message
+        await text_message_handler(upd_set, ctx)
+        self.assertEqual(get_setting("owner_contact"), "@Dragon_support")
+
+        # Unapproved user now sees @Dragon\_support in Markdown reply
+        upd_u = MagicMock()
+        upd_u.effective_user = _make_user(self.user_b, username="visitor", first_name="Kiran")
+        upd_u.effective_chat = _make_private_chat(self.user_b)
+        upd_u.message.text = "Hi"
+        upd_u.message.reply_text = AsyncMock()
+        upd_u.effective_message = upd_u.message
+        await start_handler(upd_u, ctx)
+        denied_txt = upd_u.message.reply_text.call_args[0][0]
+        self.assertIn("@Dragon\\_support", denied_txt)
+        self.assertNotIn(str(self.user_b), denied_txt)
 
 
 if __name__ == "__main__":

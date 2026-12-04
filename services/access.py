@@ -5,7 +5,15 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
-from config import get_owner_id, get_user_session, SUPPORTED_LANGUAGES
+from config import (
+    DEFAULT_OWNER_CONTACT,
+    SUPPORTED_LANGUAGES,
+    format_markdown_contact,
+    get_owner_contact,
+    get_owner_id,
+    get_user_session,
+    normalize_owner_contact,
+)
 from services.database import (
     is_owner,
     is_blocked,
@@ -31,6 +39,21 @@ def escape_md(text: Optional[str]) -> str:
     for ch in ("\\", "*", "_", "`", "[", "]"):
         out = out.replace(ch, "")
     return out.strip()
+
+
+def _get_owner_contact_display() -> Tuple[str, str]:
+    """Returns `(plain_contact, markdown_v1_safe_contact)` for user-facing notices."""
+    raw = (get_setting("owner_contact", "") or get_owner_contact() or DEFAULT_OWNER_CONTACT).strip()
+    plain = normalize_owner_contact(raw)
+    return plain, format_markdown_contact(plain)
+
+
+def _to_plain_fallback(text: str, plain_contact: str, md_contact: str) -> str:
+    """Strips Markdown formatting for plain-text fallback without corrupting contact handles."""
+    token = "__OWNER_CONTACT_PLACEHOLDER__"
+    cleaned = text.replace(md_contact, token)
+    cleaned = cleaned.replace("*", "").replace("`", "").replace("_", "").replace("\\", "")
+    return cleaned.replace(token, plain_contact)
 
 
 def _safe_str(val) -> Optional[str]:
@@ -202,15 +225,27 @@ async def enforce_user_access(
             chat_id=chat_id_val,
             chat_type=chat_type_val,
         )
-        blocked_text = "⛔ *Access Denied*\n\nYou are blocked from using this bot."
+        plain_contact, md_contact = _get_owner_contact_display()
+        blocked_text = (
+            "⛔ *Access Denied*\n\n"
+            "You are blocked from using this bot.\n"
+            f"📩 *Contact:* {md_contact}"
+        )
         if is_callback and update.callback_query:
             try:
-                await update.callback_query.answer("⛔ You are blocked from using this bot.", show_alert=True)
+                await update.callback_query.answer(
+                    f"⛔ You are blocked from using this bot. Contact {plain_contact}.",
+                    show_alert=True,
+                )
             except Exception:
                 pass
         elif update.effective_message:
             try:
                 await update.effective_message.reply_text(blocked_text, parse_mode=ParseMode.MARKDOWN)
+            except BadRequest:
+                await update.effective_message.reply_text(
+                    _to_plain_fallback(blocked_text, plain_contact, md_contact)
+                )
             except Exception:
                 pass
         elif update.effective_chat:
@@ -219,15 +254,27 @@ async def enforce_user_access(
 
     # 3. Maintenance mode guard (allows Owner/Admins only if approved; blocks general usage cleanly)
     if get_setting("maintenance_mode", "0") == "1" and not is_bot_admin(uid):
-        maint_text = "🛠 *Maintenance Mode Active*\n\nThe bot is temporarily under maintenance. Please try again later."
+        plain_contact, md_contact = _get_owner_contact_display()
+        maint_text = (
+            "🛠 *Maintenance Mode Active*\n\n"
+            "The bot is temporarily under maintenance. Please try again later.\n"
+            f"📩 *Contact:* {md_contact}"
+        )
         if is_callback and update.callback_query:
             try:
-                await update.callback_query.answer("🛠 Bot is under maintenance. Please try later.", show_alert=True)
+                await update.callback_query.answer(
+                    f"🛠 Bot is under maintenance. Contact {plain_contact}.",
+                    show_alert=True,
+                )
             except Exception:
                 pass
         elif update.effective_message:
             try:
                 await update.effective_message.reply_text(maint_text, parse_mode=ParseMode.MARKDOWN)
+            except BadRequest:
+                await update.effective_message.reply_text(
+                    _to_plain_fallback(maint_text, plain_contact, md_contact)
+                )
             except Exception:
                 pass
         return False
@@ -264,17 +311,18 @@ async def enforce_user_access(
             bot_inst = getattr(update, "_bot", None)
         await notify_owner_approval_request(bot_inst, user, chat, action_label=action_label)
 
+    plain_contact, md_contact = _get_owner_contact_display()
     deny_text = (
         "🔒 *Approval Required*\n\n"
         "You do not have permission to use this bot yet.\n"
         "An access request has been sent to the *Bot Owner* for approval.\n\n"
-        f"🆔 Your Telegram User ID: `{uid}`\n"
+        f"📩 *Contact Owner:* {md_contact}\n"
         "_Please wait until the Owner approves your request._"
     )
     if is_callback and update.callback_query:
         try:
             await update.callback_query.answer(
-                "🔒 Approval required. Request sent to the Bot Owner.",
+                f"🔒 Approval required. Contact {plain_contact}.",
                 show_alert=True,
             )
         except Exception:
@@ -284,7 +332,7 @@ async def enforce_user_access(
             await update.effective_message.reply_text(deny_text, parse_mode=ParseMode.MARKDOWN)
         except BadRequest:
             await update.effective_message.reply_text(
-                deny_text.replace("*", "").replace("`", "").replace("_", "")
+                _to_plain_fallback(deny_text, plain_contact, md_contact)
             )
     elif update.effective_chat:
         bot_inst = getattr(context, "bot", None) if context else None
