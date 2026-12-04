@@ -180,8 +180,17 @@ def get_owner_id() -> Optional[int]:
     """
     Returns the Permanent Super Owner Telegram User ID from OWNER_ID env var.
     Only this ID has irrevocable Super Owner authority. Never derived from group roles.
+    Tolerates accidental key whitespace/casing or pasted 'OWNER_ID=...' value in cloud UIs.
     """
-    raw = os.getenv("OWNER_ID", "").strip().strip('"').strip("'")
+    raw = os.getenv("OWNER_ID", "").strip()
+    if not raw:
+        for k, v in os.environ.items():
+            if k.strip().upper() in ("OWNER_ID", "BOT_OWNER_ID", "SUPER_OWNER_ID") and str(v).strip():
+                raw = str(v).strip()
+                break
+    raw = raw.strip().strip('"').strip("'").strip()
+    if "=" in raw and raw.upper().startswith(("OWNER_ID=", "BOT_OWNER_ID=", "SUPER_OWNER_ID=")):
+        raw = raw.split("=", 1)[1].strip()
     if not raw:
         return None
     try:
@@ -256,9 +265,11 @@ class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
     """Responds with 200 OK to satisfy Render/Railway Web Service health checks."""
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Telegram Bot is healthy and polling.\n")
+        owner_state = "Configured" if get_owner_id() is not None else "NOT_SET"
+        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state}\n".encode("utf-8")
+        self.wfile.write(body)
 
     def do_HEAD(self):
         self.send_response(200)

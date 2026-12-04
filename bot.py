@@ -612,9 +612,11 @@ class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
     """Responds with 200 OK to satisfy Render/Railway Web Service health checks."""
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Telegram Bot is healthy and polling.\n")
+        owner_state = "Configured" if get_owner_id() is not None else "NOT_SET"
+        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state}\n".encode("utf-8")
+        self.wfile.write(body)
 
     def do_HEAD(self):
         self.send_response(200)
