@@ -791,6 +791,179 @@ class TestProgressTracking(unittest.TestCase):
             self.assertEqual(res[0], sample)
             self.assertIsNone(_get_from_cache(sample, "hi", "auto"))
 
+    def test_resolve_language_input_and_normalization(self):
+        from config import resolve_language_input, normalize_language_code
+        self.assertEqual(normalize_language_code("ZH-CN"), "zh-CN")
+        self.assertEqual(resolve_language_input("Tamil"), "ta")
+        self.assertEqual(resolve_language_input("chinese"), "zh-CN")
+        self.assertEqual(resolve_language_input("urdu"), "ur")
+        self.assertIsNone(resolve_language_input("nonexistent_xyz"))
+
+    def test_mymemory_source_guess_and_error_rejection(self):
+        from services.translator import _guess_mymemory_source, _is_valid_translation_result
+        self.assertEqual(_guess_mymemory_source("Hello world", "hi-IN"), "en-GB")
+        self.assertIsNone(_guess_mymemory_source("Hello world", "en-GB"))
+        self.assertEqual(_guess_mymemory_source("यह हिंदी पाठ है", "en-GB"), "hi-IN")
+        self.assertFalse(_is_valid_translation_result("MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS"))
+        self.assertFalse(_is_valid_translation_result("PLEASE SELECT TWO DISTINCT LANGUAGES"))
+
+    def test_utf16_txt_decoding_and_bom_cleanup(self):
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "utf16_input.txt")
+        output_file = os.path.join(TEMP_DIR, "utf16_output.txt")
+        with open(input_file, "w", encoding="utf-16") as f:
+            f.write("Hello friend.\nThis file uses UTF-16.")
+        try:
+            with patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk):
+                res = translate_txt(input_file, output_file, target_lang="hi")
+            with open(res, "r", encoding="utf-8") as f:
+                out_text = f.read()
+            self.assertNotIn("ÿþ", out_text)
+            self.assertNotIn("\x00", out_text)
+            self.assertIn("[hi]", out_text)
+        finally:
+            for p in (input_file, output_file):
+                if os.path.exists(p):
+                    os.remove(p)
+
+    def test_mixed_language_recovery_mixed_scripts_and_batch_retry(self):
+        from services.translator import (
+            clear_translation_cache,
+            _maybe_recover_mixed_language,
+            _output_needs_individual_retry,
+        )
+        clear_translation_cache()
+
+        mixed_hi = "Introduction: यह पुस्तक बहुत उपयोगी है। Let's read chapter one. धन्यवाद।"
+        def fake_multi_q(items, target_lang="hi", source_lang="auto", retries=2):
+            mapping = {
+                "Introduction: यह पुस्तक बहुत उपयोगी है।": "Introduction: यह पुस्तक बहुत उपयोगी है।",
+                "Let's read chapter one.": "आइए पहला अध्याय पढ़ें।",
+                "धन्यवाद।": "धन्यवाद।",
+                "Introduction": "परिचय",
+                "Bonjour!": "Hello!",
+                "This is mixed English and French.": "This is mixed English and French.",
+                "Merci beaucoup!": "Thank you very much!",
+            }
+            return [mapping.get(it, it) for it in items]
+
+        with patch("services.translator._translate_batch_native_api", side_effect=fake_multi_q), \
+             patch("services.translator._translate_single_chunk_raw", side_effect=lambda t, **kw: ("परिचय", True) if "Introduction" in t else (t, True)):
+            rec_hi = _maybe_recover_mixed_language(mixed_hi, mixed_hi, "hi", "hi")
+            self.assertIsNotNone(rec_hi)
+            self.assertIn("परिचय", rec_hi)
+            self.assertIn("आइए पहला अध्याय पढ़ें।", rec_hi)
+            self.assertNotIn("Let's read chapter one", rec_hi)
+
+            mixed_en = "Bonjour! This is mixed English and French. Merci beaucoup!"
+            rec_en = _maybe_recover_mixed_language(mixed_en, mixed_en, "en", "en")
+            self.assertEqual(rec_en, "Hello! This is mixed English and French. Thank you very much!")
+
+        # Batch script validation catches DELIM corruption/passthrough on Japanese->EN
+        self.assertTrue(_output_needs_individual_retry("日本語テスト", "日本語テストす", "en"))
+        self.assertFalse(_output_needs_individual_retry("Hello world", "नमस्ते दुनिया", "hi"))
+
+    def test_docx_textbox_sdt_and_xml_control_safety(self):
+        from services.translator import clear_translation_cache
+        from docx.oxml import parse_xml
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "textbox_input.docx")
+        output_file = os.path.join(TEMP_DIR, "textbox_output.docx")
+
+        doc = docx.Document()
+        p = doc.add_paragraph("Body paragraph")
+        # Inject a Word textbox inside body XML
+        tb_xml = parse_xml(
+            '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '  <w:r><w:t>Hidden box</w:t><w:pict><w:txbxContent><w:p><w:r><w:t>Callout Box Text</w:t></w:r></w:p></w:txbxContent></w:pict></w:r>'
+            '</w:p>'
+        )
+        doc.element.body.append(tb_xml)
+        doc.save(input_file)
+
+        try:
+            def _mock_with_ctrl(txt, target_lang="hi", **kw):
+                return _mock_translate_chunk(txt, target_lang=target_lang) + "\x00\x0b"
+
+            with patch("services.translator._translate_single_chunk", side_effect=_mock_with_ctrl):
+                res_path = translate_docx(input_file, output_file, target_lang="hi")
+            out_doc = docx.Document(res_path)
+            all_xml_text = "".join(t.text or "" for t in out_doc.element.body.iter() if t.tag.endswith("}t"))
+            self.assertIn("[hi] Body paragraph", all_xml_text)
+            self.assertIn("[hi] Hidden box", all_xml_text)
+            self.assertIn("[hi] Callout Box Text", all_xml_text)
+        finally:
+            for p_f in (input_file, output_file):
+                if os.path.exists(p_f):
+                    os.remove(p_f)
+
+    def test_epub_dropcap_charset_lang_and_toc_translation(self):
+        import zipfile
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "dropcap_input.epub")
+        output_file = os.path.join(TEMP_DIR, "dropcap_output.epub")
+
+        book = epub.EpubBook()
+        book.set_identifier("test-dropcap-epub")
+        book.set_title("English Title")
+        book.set_language("en")
+
+        c1 = epub.EpubHtml(title="First Chapter", file_name="c1.xhtml", lang="en")
+        c1.content = (
+            b'<?xml version="1.0" encoding="ISO-8859-1"?>'
+            b'<html><body>'
+            b'<p><span class="drop"><b>H</b></span>ello <i>world</i>!</p>'
+            b'</body></html>'
+        )
+        book.add_item(c1)
+        book.toc = (epub.Link("c1.xhtml", "First Chapter", "c1"),)
+        book.spine = ["nav", c1]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        epub.write_epub(input_file, book)
+
+        try:
+            with patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk):
+                res_path = translate_epub(input_file, output_file, target_lang="hi")
+            read_b = epub.read_epub(res_path)
+            self.assertEqual(read_b.get_metadata("DC", "language")[0][0], "hi")
+            self.assertIn("[hi] English Title", read_b.title)
+            with zipfile.ZipFile(res_path, "r") as zf:
+                c1_name = next(n for n in zf.namelist() if n.endswith("c1.xhtml"))
+                html_out = zf.read(c1_name).decode("utf-8")
+            self.assertIn('lang="hi"', html_out)
+            self.assertIn("[hi] Hello", html_out)
+            self.assertIn("<i>world</i>", html_out)
+        finally:
+            for p_f in (input_file, output_file):
+                if os.path.exists(p_f):
+                    os.remove(p_f)
+
+    def test_pdf_unicode_hyphen_and_encrypted_pdf_handling(self):
+        import pypdf
+        from services.translator import _clean_pdf_page_text
+        raw = "Das ist ein groß-\nartiges Buch.\nÜber mehrere Zeilen."
+        cleaned = _clean_pdf_page_text(raw)
+        self.assertIn("großartiges Buch.", cleaned)
+
+        enc_pdf = os.path.join(TEMP_DIR, "enc_locked.pdf")
+        out_docx = os.path.join(TEMP_DIR, "enc_out.docx")
+        w = pypdf.PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        w.encrypt("secret123")
+        with open(enc_pdf, "wb") as f:
+            w.write(f)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                translate_pdf(enc_pdf, out_docx, target_lang="hi")
+            self.assertIn("password-protected", str(ctx.exception).lower())
+        finally:
+            for p_f in (enc_pdf, out_docx):
+                if os.path.exists(p_f):
+                    os.remove(p_f)
+
 
 if __name__ == "__main__":
     unittest.main()

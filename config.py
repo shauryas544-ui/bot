@@ -172,8 +172,21 @@ except ValueError:
 MAX_WORKERS = min(32, (os.cpu_count() or 2) * 2 + 4)
 THREAD_POOL = ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="doc_worker")
 
+def normalize_language_code(code: Optional[str]) -> str:
+    """Normalizes translation language codes while preserving regional tags like zh-CN / zh-TW."""
+    val = (code or "").strip()
+    if not val:
+        return "hi"
+    low = val.lower()
+    if low in ("zh", "zh-cn", "zh_cn", "chinese"):
+        return "zh-CN"
+    if low in ("zh-tw", "zh_tw"):
+        return "zh-TW"
+    return low
+
+
 # Default translation target language
-DEFAULT_LANGUAGE = os.getenv("DEFAULT_LANGUAGE", "hi").strip().lower()
+DEFAULT_LANGUAGE = normalize_language_code(os.getenv("DEFAULT_LANGUAGE", "hi"))
 DEFAULT_OWNER_CONTACT = "@Dragonsupreme"
 
 
@@ -276,7 +289,40 @@ SUPPORTED_LANGUAGES: Dict[str, str] = {
     "ar": "Arabic 🇸🇦",
     "bn": "Bengali 🇧🇩",
     "mr": "Marathi 🇮🇳",
+    "ta": "Tamil 🇮🇳",
+    "te": "Telugu 🇮🇳",
+    "gu": "Gujarati 🇮🇳",
+    "pa": "Punjabi 🇮🇳",
+    "ur": "Urdu 🇵🇰",
+    "kn": "Kannada 🇮🇳",
+    "ml": "Malayalam 🇮🇳",
+    "ne": "Nepali 🇳🇵",
+    "zh-CN": "Chinese 🇨🇳",
+    "ja": "Japanese 🇯🇵",
+    "ko": "Korean 🇰🇷",
+    "pt": "Portuguese 🇵🇹",
+    "it": "Italian 🇮🇹",
+    "tr": "Turkish 🇹🇷",
+    "id": "Indonesian 🇮🇩",
 }
+
+
+def resolve_language_input(raw: Optional[str]) -> Optional[str]:
+    """Resolves user-typed language code or English language name to a SUPPORTED_LANGUAGES key."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    norm = normalize_language_code(cleaned)
+    if norm in SUPPORTED_LANGUAGES:
+        return norm
+    low = cleaned.lower()
+    for code, label in SUPPORTED_LANGUAGES.items():
+        base_name = label.split()[0].strip().lower()
+        if low == code.lower() or low == base_name or low in label.lower():
+            return code
+    return None
 
 # Supported document extensions (including PDF)
 SUPPORTED_EXTENSIONS = {".txt", ".docx", ".epub", ".pdf"}

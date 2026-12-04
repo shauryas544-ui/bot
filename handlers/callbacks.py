@@ -15,6 +15,7 @@ from config import (
     set_user_language,
     clear_active_file,
     set_awaiting_split,
+    redact_sensitive_text,
 )
 from services.translator import translate_file, translate_text, ProgressTracker, format_progress_message
 from services.database import set_user_preferred_language, log_activity
@@ -211,8 +212,9 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
             except Exception:
                 pass
         except Exception as exc:
-            logger.error(f"Error during text translation: {exc}", exc_info=True)
-            await update.effective_chat.send_message(f"❌ Translation failed: {exc}")
+            logger.error(f"Error during text translation: {redact_sensitive_text(str(exc))}", exc_info=True)
+            safe_err = redact_sensitive_text(str(exc))[:200]
+            await update.effective_chat.send_message(f"❌ Translation failed: {safe_err}")
         finally:
             clear_active_file(user.id, remove_file=True)
         return
@@ -262,7 +264,7 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
         )
 
         stem, _ = os.path.splitext(active_file.name)
-        clean_stem = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', stem)[:40] or "document"
+        clean_stem = re.sub(r'[\\/*?:"<>|\s]+', '_', stem).strip('_')[:40] or "document"
         out_ext = os.path.splitext(output_path)[1]
         out_filename = f"translated_{clean_stem}{out_ext}"
 
@@ -339,8 +341,8 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
             pass
 
     except Exception as exc:
-        logger.error(f"Error during file translation: {exc}", exc_info=True)
-        safe_err = str(exc).replace("`", "'")
+        logger.error(f"Error during file translation: {redact_sensitive_text(str(exc))}", exc_info=True)
+        safe_err = redact_sensitive_text(str(exc)).replace("`", "'")[:250]
         try:
             await update.effective_chat.send_message(
                 f"❌ *Translation Failed:*\n`{safe_err}`\n\nPlease try again.",

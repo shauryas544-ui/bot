@@ -299,6 +299,47 @@ class TestBotFlows(unittest.IsolatedAsyncioTestCase):
             cb_update.effective_chat.send_document.assert_awaited_once()
             self.assertFalse(os.path.exists(out_file))
 
+    async def test_language_command_argument_and_unicode_filename_sync(self):
+        import bot
+        from services.database import get_user_preferred_language
+
+        update = MagicMock()
+        update.effective_user.id = self.user_id
+        update.message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = ["Tamil"]
+
+        await language_handler(update, context)
+        self.assertEqual(get_user_preferred_language(self.user_id), "ta")
+        self.assertEqual(get_user_session(self.user_id).target_language, "ta")
+        self.assertIn("Tamil", update.message.reply_text.call_args[0][0])
+
+        # Verify Unicode document filename is preserved nicely on bot.py translation output
+        test_txt = os.path.join(TEMP_DIR, "हिंदी_दस्तावेज.txt")
+        with open(test_txt, "w", encoding="utf-8") as f:
+            f.write("Hello")
+        bot.set_active_file(self.user_id, test_txt, "हिंदी_दस्तावेज.txt", ".txt")
+
+        cb_update = MagicMock()
+        cb_update.effective_user.id = self.user_id
+        cb_update.effective_chat.id = self.user_id
+        cb_update.callback_query.data = "action_translate"
+        cb_update.callback_query.answer = AsyncMock()
+        status_mock = MagicMock()
+        status_mock.delete = AsyncMock()
+        cb_update.effective_chat.send_message = AsyncMock(return_value=status_mock)
+        cb_update.effective_chat.send_document = AsyncMock()
+
+        with patch("bot.translate_file") as mock_trans:
+            out_file = os.path.join(TEMP_DIR, "translated_hi_doc.txt")
+            with open(out_file, "w", encoding="utf-8") as f:
+                f.write("வணக்கம்")
+            mock_trans.return_value = out_file
+            await bot.callback_query_handler(cb_update, MagicMock())
+            self.assertEqual(mock_trans.call_args[0][2], "ta")
+            sent_fname = cb_update.effective_chat.send_document.call_args.kwargs["filename"]
+            self.assertIn("हिंदी_दस्तावेज", sent_fname)
+
 
 if __name__ == "__main__":
     unittest.main()

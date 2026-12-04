@@ -205,6 +205,7 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
         pass
 
     session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
     lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
     # Present action keyboard

@@ -12,11 +12,14 @@ from config import (
     get_user_session,
     get_backup_chat_id,
     save_backup_chat_id_to_env,
+    set_user_language,
+    resolve_language_input,
 )
 from services.database import (
     is_owner,
     is_bot_admin,
     get_user_preferred_language,
+    set_user_preferred_language,
     upsert_group,
     log_activity,
 )
@@ -106,13 +109,30 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     session = get_user_session(user.id)
     session.target_language = get_user_preferred_language(user.id)
+
+    raw_args = getattr(context, "args", None) if context else None
+    if isinstance(raw_args, list) and raw_args:
+        requested = " ".join(str(a) for a in raw_args).strip()
+        resolved = resolve_language_input(requested)
+        if resolved:
+            set_user_language(user.id, resolved)
+            set_user_preferred_language(user.id, resolved)
+            log_activity(user.id, "set_language", details=f"lang={resolved}", status="allowed")
+            lang_label = SUPPORTED_LANGUAGES[resolved]
+            await update.message.reply_text(
+                f"✅ *Target language updated to `{lang_label}`!*\n\n"
+                "Any text or document you send/translate will now use this language.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
     reply_markup = build_language_keyboard(session.target_language)
     lang_label = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
 
     prompt_text = (
         f"🌐 *Select Target Translation Language*\n\n"
         f"Currently selected: *{lang_label}*\n"
-        "Choose a language from the options below:"
+        "Choose a language below (or send `/language Tamil` / `/language zh-CN`):"
     )
 
     await update.message.reply_text(
