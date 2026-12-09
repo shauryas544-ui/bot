@@ -34,6 +34,7 @@ from services.database import (
     list_pending_requests,
     list_recent_activity,
     list_groups,
+    sync_owner_from_env,
 )
 from handlers.commands import start_handler, language_handler, status_handler
 from handlers.callbacks import callback_query_handler
@@ -615,6 +616,200 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
         denied_txt = upd_u.message.reply_text.call_args[0][0]
         self.assertIn("@Dragon\\_support", denied_txt)
         self.assertNotIn(str(self.user_b), denied_txt)
+
+    # 15. Signed Telegram Cloud Snapshot survives complete DB container wipes
+    async def test_15_cloud_state_sync_sign_wipe_and_restore(self):
+        from services.database import (
+            set_user_preferred_language,
+            get_user_preferred_language,
+        )
+        from services.state_sync import (
+            export_db_snapshot,
+            sign_state_payload,
+            verify_and_decode_state_bytes,
+            restore_snapshot_into_db,
+        )
+
+        approve_user(self.user_a, self.owner_id, username="alpha", first_name="Alpha")
+        set_user_preferred_language(self.user_a, "fr")
+        block_user(self.user_b, self.owner_id, reason="Spammer")
+        add_bot_admin(self.trusted_admin_uid, self.owner_id)
+        toggle_admin_permission(self.trusted_admin_uid, "can_approve_users", self.owner_id)
+        set_setting("owner_contact", "@CustomSupport", self.owner_id)
+
+        snap = export_db_snapshot(self.db_path, bump_version=True)
+        signed_bytes = sign_state_payload(snap, bot_token="unit_tok_123", owner_id=self.owner_id)
+
+        # Verify tampering fails HMAC verification strictly
+        tampered = signed_bytes.replace(b"@CustomSupport", b"@EvilFakeUserX")
+        self.assertIsNone(verify_and_decode_state_bytes(tampered, bot_token="unit_tok_123", owner_id=self.owner_id))
+
+        decoded = verify_and_decode_state_bytes(signed_bytes, bot_token="unit_tok_123", owner_id=self.owner_id)
+        self.assertIsNotNone(decoded)
+
+        # Simulate complete Render container disk wipe onto a fresh empty SQLite file
+        wiped_db = os.path.join(TEMP_DIR, f"test_wiped_{int(time.time() * 1000)}.sqlite3")
+        try:
+            set_db_path_for_tests(wiped_db)
+            self.assertFalse(is_approved_user(self.user_a))
+            applied = restore_snapshot_into_db(wiped_db, decoded)
+            self.assertTrue(applied)
+
+            # All permissions, blocks, admins, settings, and language prefs survived wipe!
+            self.assertTrue(is_approved_user(self.user_a))
+            self.assertEqual(get_user_preferred_language(self.user_a), "fr")
+            self.assertTrue(is_blocked(self.user_b))
+            self.assertTrue(is_bot_admin(self.trusted_admin_uid))
+            self.assertTrue(has_permission(self.trusted_admin_uid, "can_approve_users"))
+            self.assertEqual(get_setting("owner_contact"), "@CustomSupport")
+
+            # Now Owner explicitly revokes user_a -> pushed snapshot must remove user_a on next restore
+            revoke_user(self.user_a, self.owner_id)
+            snap2 = export_db_snapshot(wiped_db, bump_version=True)
+            signed2 = sign_state_payload(snap2, bot_token="unit_tok_123", owner_id=self.owner_id)
+            decoded2 = verify_and_decode_state_bytes(signed2, bot_token="unit_tok_123", owner_id=self.owner_id)
+
+            wiped_db2 = os.path.join(TEMP_DIR, f"test_wiped2_{int(time.time() * 1000)}.sqlite3")
+            try:
+                set_db_path_for_tests(wiped_db2)
+                self.assertTrue(restore_snapshot_into_db(wiped_db2, decoded2))
+                self.assertFalse(is_approved_user(self.user_a))
+                self.assertTrue(is_blocked(self.user_b))
+            finally:
+                for ext in ("", "-wal", "-shm"):
+                    if os.path.exists(wiped_db2 + ext):
+                        os.remove(wiped_db2 + ext)
+        finally:
+            set_db_path_for_tests(self.db_path)
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(wiped_db + ext):
+                    os.remove(wiped_db + ext)
+
+    # 16. Env allowlist (APPROVED_USERS / BOT_ADMINS / BLOCKED_USERS) + Telegram HTTP Sync round-trip
+    async def test_16_env_allowlist_and_mocked_telegram_cloud_sync(self):
+        from services import state_sync
+
+        orig_app = os.environ.get("APPROVED_USERS")
+        orig_adm = os.environ.get("BOT_ADMINS")
+        orig_blk = os.environ.get("BLOCKED_USERS")
+        saved_pinned = dict(state_sync._PINNED_MSG_MAP)
+        saved_ver = state_sync._KNOWN_CLOUD_VERSION
+        saved_restored = set(state_sync._RESTORED_PATHS)
+
+        wiped_cloud_db = os.path.join(TEMP_DIR, f"test_cloud_{int(time.time() * 1000)}.sqlite3")
+        try:
+            os.environ["APPROVED_USERS"] = f"{self.user_a}, {self.user_b}"
+            os.environ["BOT_ADMINS"] = str(self.trusted_admin_uid)
+            os.environ["BLOCKED_USERS"] = f"{self.owner_id}, {self.user_b}"  # Owner immune; user_b blocked beats approved
+
+            sync_owner_from_env(self.db_path)
+            self.assertTrue(is_owner(self.owner_id))
+            self.assertFalse(is_blocked(self.owner_id))
+            self.assertTrue(is_approved_user(self.user_a))
+            self.assertTrue(is_blocked(self.user_b))
+            self.assertFalse(is_approved_user(self.user_b))
+            self.assertTrue(is_bot_admin(self.trusted_admin_uid))
+
+            # Mock Telegram HTTP endpoints for sendDocument -> pinChatMessage -> editMessageMedia -> getChat -> getFile
+            stored_files = {}
+            pinned_state = {"msg_id": None, "file_bytes": None}
+
+            class _Resp:
+                def __init__(self, status_code=200, json_data=None, content=b"", content_type="application/json"):
+                    self.status_code = status_code
+                    self._json = json_data
+                    self.content = content
+                    self.headers = {"content-type": content_type}
+                    self.text = ""
+
+                def json(self):
+                    return self._json
+
+            def _fake_post(url, data=None, files=None, timeout=15):
+                if url.endswith("/sendDocument"):
+                    f_bytes = files["document"][1].read()
+                    pinned_state["msg_id"] = 777
+                    pinned_state["file_bytes"] = f_bytes
+                    stored_files["snap_path"] = f_bytes
+                    return _Resp(200, {"ok": True, "result": {"message_id": 777}})
+                if url.endswith("/pinChatMessage"):
+                    return _Resp(200, {"ok": True, "result": True})
+                if url.endswith("/editMessageMedia"):
+                    f_bytes = files["doc"][1].read()
+                    pinned_state["file_bytes"] = f_bytes
+                    stored_files["snap_path"] = f_bytes
+                    return _Resp(200, {"ok": True, "result": {"message_id": pinned_state["msg_id"]}})
+                return _Resp(404, {"ok": False})
+
+            def _fake_get(url, params=None, timeout=15):
+                if url.endswith("/getChat"):
+                    if pinned_state["msg_id"]:
+                        return _Resp(
+                            200,
+                            {
+                                "ok": True,
+                                "result": {
+                                    "pinned_message": {
+                                        "message_id": pinned_state["msg_id"],
+                                        "caption": state_sync.STATE_TAG,
+                                        "document": {"file_id": "FILE_SNAP_1", "file_name": state_sync.SNAPSHOT_FILENAME},
+                                    }
+                                },
+                            },
+                        )
+                    return _Resp(200, {"ok": True, "result": {}})
+                if url.endswith("/getFile"):
+                    return _Resp(200, {"ok": True, "result": {"file_path": "documents/snap.json"}})
+                if "/file/bot" in url:
+                    return _Resp(200, None, content=stored_files["snap_path"], content_type="application/octet-stream")
+                return _Resp(404, {"ok": False})
+
+            state_sync._PINNED_MSG_MAP.clear()
+            state_sync._KNOWN_CLOUD_VERSION = 0
+            state_sync._RESTORED_PATHS.add(self.db_path)
+
+            with patch.object(state_sync, "BOT_TOKEN", "test_tok_999"), \
+                 patch.object(state_sync._http, "post", side_effect=_fake_post), \
+                 patch.object(state_sync._http, "get", side_effect=_fake_get):
+                ok1, _ = state_sync.push_cloud_state(self.db_path, force_enable=True)
+                self.assertTrue(ok1)
+                self.assertEqual(pinned_state["msg_id"], 777)
+
+                # Approve another user and push again -> updates pinned msg in place via editMessageMedia
+                approve_user(5551234, self.owner_id, username="new_perm")
+                ok2, _ = state_sync.push_cloud_state(self.db_path, force_enable=True)
+                self.assertTrue(ok2)
+
+                # Clear env lists and simulate a fresh wiped container restoring purely from Telegram Cloud!
+                os.environ.pop("APPROVED_USERS", None)
+                os.environ.pop("BOT_ADMINS", None)
+                os.environ.pop("BLOCKED_USERS", None)
+                state_sync._PINNED_MSG_MAP.clear()
+                state_sync._KNOWN_CLOUD_VERSION = 0
+                set_db_path_for_tests(wiped_cloud_db)
+                self.assertFalse(is_approved_user(5551234))
+
+                restored = state_sync.restore_cloud_state(wiped_cloud_db, force_enable=True)
+                self.assertTrue(restored)
+                self.assertTrue(is_approved_user(5551234))
+                self.assertTrue(is_approved_user(self.user_a))
+                self.assertTrue(is_blocked(self.user_b))
+                self.assertTrue(is_bot_admin(self.trusted_admin_uid))
+        finally:
+            set_db_path_for_tests(self.db_path)
+            for k, orig in (("APPROVED_USERS", orig_app), ("BOT_ADMINS", orig_adm), ("BLOCKED_USERS", orig_blk)):
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+            state_sync._PINNED_MSG_MAP.clear()
+            state_sync._PINNED_MSG_MAP.update(saved_pinned)
+            state_sync._KNOWN_CLOUD_VERSION = saved_ver
+            state_sync._RESTORED_PATHS.clear()
+            state_sync._RESTORED_PATHS.update(saved_restored)
+            for ext in ("", "-wal", "-shm"):
+                if os.path.exists(wiped_cloud_db + ext):
+                    os.remove(wiped_cloud_db + ext)
 
 
 if __name__ == "__main__":

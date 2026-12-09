@@ -244,6 +244,48 @@ def get_owner_id() -> Optional[int]:
         return None
 
 
+def parse_id_list_env(var_name: str) -> list:
+    """Parses comma/whitespace-separated numeric Telegram User IDs from an environment variable."""
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        for k, v in os.environ.items():
+            if k.strip().upper() == var_name.upper() and str(v).strip():
+                raw = str(v).strip()
+                break
+    raw = raw.strip().strip('"').strip("'").strip()
+    if not raw:
+        return []
+    out = []
+    seen = set()
+    for part in re.split(r"[\s,;]+", raw):
+        tok = part.strip().lstrip("@")
+        if not tok:
+            continue
+        try:
+            uid = int(tok)
+            if uid > 0 and uid not in seen:
+                seen.add(uid)
+                out.append(uid)
+        except ValueError:
+            logger.warning(f"Ignoring non-numeric entry '{part}' in {var_name}.")
+    return out
+
+
+def get_env_approved_users() -> list:
+    """Optional permanent allowlist of numeric User IDs via APPROVED_USERS env var."""
+    return parse_id_list_env("APPROVED_USERS")
+
+
+def get_env_bot_admins() -> list:
+    """Optional permanent list of Bot Admin User IDs via BOT_ADMINS env var."""
+    return parse_id_list_env("BOT_ADMINS")
+
+
+def get_env_blocked_users() -> list:
+    """Optional permanent blocklist of numeric User IDs via BLOCKED_USERS env var."""
+    return parse_id_list_env("BLOCKED_USERS")
+
+
 def get_database_path() -> Path:
     """Resolves persistent SQLite database file path from BOT_DB_PATH or DATABASE_PATH."""
     raw = (
@@ -344,7 +386,8 @@ class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         owner_state = "Configured" if get_owner_id() is not None else "NOT_SET"
-        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state}\n".encode("utf-8")
+        sync_state = "BackupGroup" if get_backup_chat_id() else ("OwnerCloudPin" if get_owner_id() is not None else "LocalOnly")
+        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state} | Sync: {sync_state}\n".encode("utf-8")
         self.wfile.write(body)
 
     def do_HEAD(self):

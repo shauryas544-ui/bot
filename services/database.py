@@ -13,7 +13,11 @@ from config import (
     get_owner_id,
     get_owner_contact,
     get_backup_chat_id,
+    get_env_approved_users,
+    get_env_bot_admins,
+    get_env_blocked_users,
 )
+from services.state_sync import restore_cloud_state, schedule_state_sync
 
 logger = logging.getLogger("telegram_doc_bot.database")
 
@@ -220,12 +224,25 @@ def init_db(db_path: Optional[str] = None) -> None:
                     )
 
             _INITIALIZED_PATHS.add(target_path)
+            if _ACTIVE_DB_PATH is None:
+                try:
+                    restore_cloud_state(target_path)
+                except Exception as sync_err:
+                    logger.warning(f"Non-critical cloud state restore skipped: {sync_err}")
             sync_owner_from_env(target_path)
         except Exception as exc:
             logger.error(f"Database initialization failed: {exc}", exc_info=True)
             raise
         finally:
             conn.close()
+
+
+def _checkpoint_wal(conn: sqlite3.Connection) -> None:
+    """Flushes committed WAL pages cleanly into the main SQLite file."""
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except Exception:
+        pass
 
 
 def _ensure_init() -> str:
@@ -237,11 +254,17 @@ def _ensure_init() -> str:
 
 def sync_owner_from_env(db_path: Optional[str] = None) -> Optional[int]:
     """
-    Synchronizes the immutable Super Owner row from OWNER_ID env variable.
+    Synchronizes the immutable Super Owner row from OWNER_ID env variable,
+    plus any permanent allowlist/admin/blocklist entries configured in environment variables
+    (APPROVED_USERS, BOT_ADMINS, BLOCKED_USERS).
     Ensures Owner can never be blocked, revoked, or demoted.
     """
     owner_id = get_owner_id()
-    if owner_id is None:
+    env_blocked = get_env_blocked_users()
+    env_admins = get_env_bot_admins()
+    env_approved = get_env_approved_users()
+
+    if owner_id is None and not (env_blocked or env_admins or env_approved):
         return None
     target_path = db_path or _ensure_init()
     now = _utc_now_iso()
@@ -249,29 +272,106 @@ def sync_owner_from_env(db_path: Optional[str] = None) -> Optional[int]:
         conn = _get_connection(target_path)
         try:
             with conn:
-                conn.execute(
-                    """
-                    INSERT INTO owner (id, user_id, updated_at)
-                    VALUES (1, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        user_id = excluded.user_id,
-                        updated_at = excluded.updated_at
-                    """,
-                    (owner_id, now),
-                )
-                # Ensure Owner cannot remain blocked
-                conn.execute("DELETE FROM blocked_users WHERE user_id = ?", (owner_id,))
-                # Ensure Owner exists in users table with 'owner' role
-                conn.execute(
-                    """
-                    INSERT INTO users (user_id, role, first_seen_at, last_seen_at)
-                    VALUES (?, 'owner', ?, ?)
-                    ON CONFLICT(user_id) DO UPDATE SET
-                        role = 'owner',
-                        last_seen_at = excluded.last_seen_at
-                    """,
-                    (owner_id, now, now),
-                )
+                if owner_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO owner (id, user_id, updated_at)
+                        VALUES (1, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            user_id = excluded.user_id,
+                            updated_at = excluded.updated_at
+                        """,
+                        (owner_id, now),
+                    )
+                    # Ensure Owner cannot remain blocked
+                    conn.execute("DELETE FROM blocked_users WHERE user_id = ?", (owner_id,))
+                    # Ensure Owner exists in users table with 'owner' role
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, role, first_seen_at, last_seen_at)
+                        VALUES (?, 'owner', ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            role = 'owner',
+                            last_seen_at = excluded.last_seen_at
+                        """,
+                        (owner_id, now, now),
+                    )
+
+                actor_seed = owner_id if owner_id is not None else 0
+                blocked_set = set()
+                for b_uid in env_blocked:
+                    if owner_id is not None and b_uid == owner_id:
+                        continue
+                    blocked_set.add(b_uid)
+                    conn.execute("DELETE FROM approved_users WHERE user_id = ?", (b_uid,))
+                    conn.execute("DELETE FROM bot_admins WHERE user_id = ?", (b_uid,))
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO blocked_users (user_id, blocked_by, reason, blocked_at)
+                        VALUES (?, ?, 'Configured via BLOCKED_USERS env', ?)
+                        """,
+                        (b_uid, actor_seed, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, role, first_seen_at, last_seen_at)
+                        VALUES (?, 'blocked', ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET role = 'blocked', last_seen_at = excluded.last_seen_at
+                        """,
+                        (b_uid, now, now),
+                    )
+
+                for a_uid in env_admins:
+                    if (owner_id is not None and a_uid == owner_id) or a_uid in blocked_set:
+                        continue
+                    if conn.execute("SELECT 1 FROM blocked_users WHERE user_id = ?", (a_uid,)).fetchone():
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO bot_admins (user_id, added_by, added_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (a_uid, actor_seed, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO admin_permissions
+                            (user_id, can_view_users, can_approve_users, can_block_users, can_view_stats, can_manage_groups, updated_at)
+                        VALUES (?, 1, 0, 0, 1, 0, ?)
+                        """,
+                        (a_uid, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, role, first_seen_at, last_seen_at)
+                        VALUES (?, 'admin', ?, ?)
+                        ON CONFLICT(user_id) DO NOTHING
+                        """,
+                        (a_uid, now, now),
+                    )
+
+                for ap_uid in env_approved:
+                    if (owner_id is not None and ap_uid == owner_id) or ap_uid in blocked_set:
+                        continue
+                    if conn.execute("SELECT 1 FROM blocked_users WHERE user_id = ?", (ap_uid,)).fetchone():
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO approved_users (user_id, approved_by, approved_at, notes)
+                        VALUES (?, ?, ?, 'Configured via APPROVED_USERS env')
+                        """,
+                        (ap_uid, actor_seed, now),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, role, first_seen_at, last_seen_at)
+                        VALUES (?, 'approved', ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            role = CASE WHEN users.role IN ('owner', 'admin') THEN users.role ELSE 'approved' END
+                        """,
+                        (ap_uid, now, now),
+                    )
+            _checkpoint_wal(conn)
             return owner_id
         finally:
             conn.close()
@@ -527,6 +627,8 @@ def set_user_preferred_language(user_id: int, lang_code: str) -> None:
                     """,
                     (int(user_id), lang_code, now, now),
                 )
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
         finally:
             conn.close()
 
@@ -691,6 +793,9 @@ def create_or_get_pending_request(
                 )
 
             row = conn.execute("SELECT * FROM pending_requests WHERE user_id = ?", (uid,)).fetchone()
+            if should_notify:
+                _checkpoint_wal(conn)
+                schedule_state_sync(path)
             return (dict(row) if row else None), should_notify
         finally:
             conn.close()
@@ -770,6 +875,8 @@ def approve_user(
                 details=f"Approved user {uid}",
                 status="allowed",
             )
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, f"User `{uid}` has been approved."
         finally:
             conn.close()
@@ -813,6 +920,8 @@ def reject_user(target_user_id: int, actor_user_id: int) -> Tuple[bool, str]:
                     (uid, now, now),
                 )
             log_activity(actor_user_id, "admin_reject_user", details=f"Rejected user {uid}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, f"User `{uid}` request has been rejected."
         finally:
             conn.close()
@@ -855,6 +964,8 @@ def revoke_user(target_user_id: int, actor_user_id: int) -> Tuple[bool, str]:
                     (now, uid),
                 )
             log_activity(actor_user_id, "admin_revoke_user", details=f"Revoked user {uid}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             if deleted:
                 return True, f"Access revoked for user `{uid}`."
             return True, f"User `{uid}` access cleared (was not actively approved)."
@@ -928,6 +1039,8 @@ def block_user(
                     (uid, eff_username, eff_first_name, now, now),
                 )
             log_activity(actor_user_id, "admin_block_user", details=f"Blocked {uid}: {clean_reason}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, f"User `{uid}` has been blocked."
         finally:
             conn.close()
@@ -960,6 +1073,8 @@ def unblock_user(target_user_id: int, actor_user_id: int) -> Tuple[bool, str]:
                 )
             log_activity(actor_user_id, "admin_unblock_user", details=f"Unblocked {uid}", status="allowed")
             if removed:
+                _checkpoint_wal(conn)
+                schedule_state_sync(path)
                 return True, f"User `{uid}` has been unblocked (status: unapproved)."
             return False, f"User `{uid}` was not in the block list."
         finally:
@@ -1028,6 +1143,8 @@ def add_bot_admin(
                     (uid, eff_username, eff_first_name, now, now),
                 )
             log_activity(actor_user_id, "owner_add_admin", details=f"Added admin {uid}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, f"User `{uid}` added as Bot Administrator."
         finally:
             conn.close()
@@ -1059,6 +1176,8 @@ def remove_bot_admin(target_user_id: int, actor_user_id: int) -> Tuple[bool, str
                 )
             log_activity(actor_user_id, "owner_remove_admin", details=f"Removed admin {uid}", status="allowed")
             if removed:
+                _checkpoint_wal(conn)
+                schedule_state_sync(path)
                 return True, f"Administrator `{uid}` removed."
             return False, f"User `{uid}` was not in the administrators list."
         finally:
@@ -1095,6 +1214,8 @@ def toggle_admin_permission(target_user_id: int, perm_name: str, actor_user_id: 
                 details=f"Admin {uid} {perm_name}={new_val}",
                 status="allowed",
             )
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, bool(new_val)
         finally:
             conn.close()
@@ -1315,6 +1436,8 @@ def toggle_group_allowed(chat_id: int, actor_user_id: int) -> Tuple[bool, bool]:
                 new_val = 0 if int(row["is_allowed"]) else 1
                 conn.execute("UPDATE groups SET is_allowed = ? WHERE chat_id = ?", (new_val, cid))
             log_activity(actor_user_id, "admin_toggle_group", details=f"Group {cid} allowed={new_val}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
             return True, bool(new_val)
         finally:
             conn.close()
@@ -1369,6 +1492,8 @@ def set_setting(key: str, value: str, actor_user_id: int) -> None:
                     (str(key), str(value), now),
                 )
             log_activity(actor_user_id, "owner_update_setting", details=f"{key}={value}", status="allowed")
+            _checkpoint_wal(conn)
+            schedule_state_sync(path)
         finally:
             conn.close()
 

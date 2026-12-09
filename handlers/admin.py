@@ -46,8 +46,10 @@ from services.database import (
     get_bot_stats,
     upsert_user,
     log_activity,
+    resolve_db_path,
 )
 from services.access import escape_md, send_safe_message
+from services.state_sync import get_sync_status_summary, push_cloud_state
 
 logger = logging.getLogger("telegram_doc_bot.admin")
 
@@ -696,11 +698,13 @@ def _render_settings_view() -> tuple:
         get_setting("owner_contact", "") or get_owner_contact() or DEFAULT_OWNER_CONTACT
     )
     contact_md = format_markdown_contact(owner_contact)
+    sync_info = get_sync_status_summary()
 
     text = (
         "⚙️ *Bot Settings (Owner-Only)*\n\n"
         f"• 🌐 *Default Language:* `{lang_label}`\n"
         f"• 📩 *Owner Contact:* {contact_md}\n"
+        f"• ☁️ *Persistence:* `{sync_info['mode_label']}`\n"
         f"• 🛠 *Maintenance Mode:* `{'ON' if maint else 'OFF'}`\n"
         f"• 🔔 *New Request Alerts:* `{'ON' if req_alert else 'OFF'}`\n"
         f"• 📡 *Live Usage Alerts:* `{'ON' if use_alert else 'OFF'}`\n"
@@ -712,6 +716,7 @@ def _render_settings_view() -> tuple:
         [InlineKeyboardButton(f"🔔 Request Alerts: {'ON' if req_alert else 'OFF'}", callback_data="adm:set_tgl:notify_owner_on_request")],
         [InlineKeyboardButton(f"📡 Usage Alerts: {'ON' if use_alert else 'OFF'}", callback_data="adm:set_tgl:notify_owner_on_usage")],
         [InlineKeyboardButton(f"🏘 Allow Enabled Groups: {'ON' if allow_grps else 'OFF'}", callback_data="adm:set_tgl:allow_groups")],
+        [InlineKeyboardButton("☁️ Sync Cloud Backup Now", callback_data="adm:cloud_sync")],
         [InlineKeyboardButton(f"📩 Owner Contact ({owner_contact})", callback_data="adm:prompt:set_contact")],
         [InlineKeyboardButton(f"🌐 Default Language ({def_lang})", callback_data="adm:deflang_menu")],
         [InlineKeyboardButton("⬅️ Back to Dashboard", callback_data="adm:home")],
@@ -948,7 +953,7 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     # Owner-Only Controls (Admin Management & Bot Settings)
-    if action in ("admins", "admcfg", "perm", "rmadmin", "settings", "set_tgl", "deflang_menu", "set_deflang"):
+    if action in ("admins", "admcfg", "perm", "rmadmin", "settings", "set_tgl", "deflang_menu", "set_deflang", "cloud_sync"):
         if not is_owner(actor_id):
             await query.answer("⛔ Owner-Only: Only the Super Owner can access this control.", show_alert=True)
             return
@@ -976,6 +981,11 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
             await _reply_or_edit(query, txt, kb)
         elif action == "settings":
             await query.answer()
+            txt, kb = _render_settings_view()
+            await _reply_or_edit(query, txt, kb)
+        elif action == "cloud_sync":
+            ok, msg_info = push_cloud_state(resolve_db_path())
+            await query.answer(msg_info[:180], show_alert=True)
             txt, kb = _render_settings_view()
             await _reply_or_edit(query, txt, kb)
         elif action == "set_tgl":

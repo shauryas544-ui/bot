@@ -112,9 +112,10 @@ BOT_DB_PATH=./bot_data.sqlite3
   - `/approve USER_ID`, `/reject USER_ID`, `/revoke USER_ID` — Manage user access
   - `/block USER_ID [reason]`, `/unblock USER_ID` — Block/unblock users
   - `/users`, `/stats`, `/cancel` — View live user activity & bot statistics
-- **Database Persistence & Render Migration:**
+- **Database Persistence, Zero-Loss Telegram Cloud Sync & Render Migration:**
   - Uses SQLite (`BOT_DB_PATH`, default `./bot_data.sqlite3`) with automatic table initialization (`owner`, `users`, `pending_requests`, `approved_users`, `blocked_users`, `bot_admins`, `admin_permissions`, `groups`, `activity_logs`, `bot_settings`).
-  - On Render Free Web Services (which use an ephemeral filesystem across full container rebuilds), attach a Render Persistent Disk mounted at `/data` and set `BOT_DB_PATH=/data/bot_data.sqlite3` (and set `OWNER_ID` in Render Environment Variables) so approvals, blocks, admins, and logs survive full redeployments.
+  - **Automatic Telegram Cloud State Sync (`services/state_sync.py`):** Automatically saves an HMAC-SHA256 signed snapshot of `approved_users`, `blocked_users`, `bot_admins`, `admin_permissions`, `groups`, `bot_settings`, and user preferences to a pinned message in your secret `BACKUP_CHAT_ID` (or Owner private chat fallback) whenever permissions change, and restores them automatically on every Render container restart/redeploy so approvals never reset.
+  - Optional env overrides (`APPROVED_USERS`, `BOT_ADMINS`, `BLOCKED_USERS` as comma-separated Telegram User IDs) or a Render Persistent Disk (`BOT_DB_PATH=/data/bot_data.sqlite3`) are also supported.
 
 ### 3. Run the Bot
 You can run the self-contained script:

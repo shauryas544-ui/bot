@@ -291,6 +291,11 @@ def main() -> None:
         )
         sys.exit(1)
     finally:
+        try:
+            from services.state_sync import flush_state_sync
+            flush_state_sync(timeout=4.0)
+        except Exception:
+            pass
         logger.info("Shutting down worker thread pool...")
         THREAD_POOL.shutdown(wait=False)
 
