@@ -40,6 +40,33 @@ from handlers.admin import handle_admin_text_input
 logger = logging.getLogger("telegram_doc_bot.files")
 
 
+def _strip_md_for_fallback(text: str) -> str:
+    return text.replace("*", "").replace("`", "").replace("_", "")
+
+
+async def _safe_reply_md(message, text: str, reply_markup=None):
+    try:
+        return await message.reply_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        return await message.reply_text(_strip_md_for_fallback(text), reply_markup=reply_markup)
+
+
+async def _safe_send_md(chat, text: str, reply_markup=None):
+    try:
+        return await chat.send_message(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        return await chat.send_message(_strip_md_for_fallback(text), reply_markup=reply_markup)
+
+
+async def _safe_edit_md(msg, text: str, reply_markup=None):
+    try:
+        return await msg.edit_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return msg
+        return await msg.edit_text(_strip_md_for_fallback(text), reply_markup=reply_markup)
+
+
 def _is_group_processing_permitted(chat) -> bool:
     """
     Checks whether passive text/document processing is allowed in the current chat.
@@ -65,6 +92,59 @@ def _is_group_processing_permitted(chat) -> bool:
     if get_setting("allow_groups", "0") != "1":
         return False
     return is_group_allowed(cid)
+
+
+def _is_direct_bot_interaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    msg = update.message or update.effective_message
+    if not msg:
+        return False
+    doc = getattr(msg, "document", None)
+    if doc is not None and isinstance(getattr(doc, "file_id", None), str):
+        return True
+    bot_obj = getattr(context, "bot", None) if context else None
+    bot_id = getattr(bot_obj, "id", None)
+    reply_msg = getattr(msg, "reply_to_message", None)
+    if isinstance(bot_id, int) and not isinstance(bot_id, bool) and reply_msg is not None:
+        reply_from = getattr(reply_msg, "from_user", None)
+        if getattr(reply_from, "id", None) == bot_id:
+            return True
+    bot_uname = getattr(bot_obj, "username", None)
+    if isinstance(bot_uname, str) and bot_uname:
+        tag = f"@{bot_uname.lower()}"
+        for field_name in ("text", "caption"):
+            val = getattr(msg, field_name, None)
+            if isinstance(val, str) and tag in val.lower():
+                return True
+    return False
+
+
+async def _ensure_group_or_direct_notice(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    action_label: str,
+) -> bool:
+    chat = update.effective_chat
+    if _is_group_processing_permitted(chat):
+        return True
+    c_type = getattr(chat, "type", "private") if chat else "private"
+    if c_type not in ("group", "supergroup"):
+        return True
+    raw_cid = getattr(chat, "id", None)
+    backup_id = str(get_backup_chat_id() or "")
+    if backup_id and raw_cid is not None and str(raw_cid) == backup_id:
+        return False
+    if not _is_direct_bot_interaction(update, context):
+        return False
+    if not await enforce_user_access(update, context, action_label=action_label):
+        return False
+    msg = update.message or update.effective_message
+    if msg:
+        await _safe_reply_md(
+            msg,
+            "🔒 *Group Processing Disabled*\n\n"
+            "Please message me directly in private DM, or ask the Bot Owner to enable this group in `/admin` → *Group Management*.",
+        )
+    return False
 
 
 def format_file_size(size_bytes: int) -> str:
@@ -132,10 +212,10 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
     Handles incoming documents (.txt, .docx, .epub, .pdf).
     Requires Owner approval before downloading or processing any file.
     """
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="upload_document"):
         return
 
-    message = update.message
+    message = update.message or update.effective_message
     if not message or not message.document:
         return
 
@@ -148,28 +228,29 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
 
     doc = message.document
     original_filename = doc.file_name or "document"
+    safe_label_name = original_filename.replace("`", "'")
     ext = os.path.splitext(original_filename)[1].lower()
 
     # Validate file format
     if ext not in SUPPORTED_EXTENSIONS:
         supported_list = ", ".join(f"`{e}`" for e in sorted(SUPPORTED_EXTENSIONS))
-        await message.reply_text(
+        await _safe_reply_md(
+            message,
             f"⚠️ *Unsupported File Format*\n\n"
-            f"Received: `{original_filename}`\n"
+            f"Received: `{safe_label_name}`\n"
             f"Supported document formats are: {supported_list}\n\n"
             "Please send a valid `.txt`, `.docx`, `.epub`, or `.pdf` file.",
-            parse_mode=ParseMode.MARKDOWN,
         )
         return
 
     # Telegram bot download size limit (20 MB for standard bot tokens)
     if doc.file_size and doc.file_size > 20 * 1024 * 1024:
-        await message.reply_text(
+        await _safe_reply_md(
+            message,
             "⚠️ *File Too Large*\n\n"
-            f"The file `{original_filename}` ({format_file_size(doc.file_size)}) "
+            f"The file `{safe_label_name}` ({format_file_size(doc.file_size)}) "
             "exceeds Telegram's 20 MB bot download limit.\n"
             "Please upload a smaller file.",
-            parse_mode=ParseMode.MARKDOWN,
         )
         return
 
@@ -179,7 +260,7 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
     temp_filename = f"temp_{user.id}_{timestamp}_{safe_name}"
     local_temp_path = os.path.join(TEMP_DIR, temp_filename)
 
-    status_msg = await message.reply_text("📥 *Downloading file asynchronously...*", parse_mode=ParseMode.MARKDOWN)
+    status_msg = await _safe_reply_md(message, "📥 *Downloading file asynchronously...*")
 
     try:
         tg_file = await doc.get_file()
@@ -192,7 +273,7 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
                 os.remove(local_temp_path)
             except OSError:
                 pass
-        await status_msg.edit_text("❌ *Failed to download file from Telegram.* Please try again.")
+        await _safe_edit_md(status_msg, "❌ *Failed to download file from Telegram.* Please try again.")
         return
 
     # Save to user session buffer
@@ -219,12 +300,12 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
 
     file_size_str = format_file_size(doc.file_size or 0)
     caption_text = (
-        f"📁 *Document Received:*\n`{original_filename}` ({file_size_str})\n\n"
+        f"📁 *Document Received:*\n`{safe_label_name}` ({file_size_str})\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n"
         "Select an action to proceed:"
     )
 
-    await status_msg.edit_text(caption_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    await _safe_edit_md(status_msg, caption_text, reply_markup=reply_markup)
 
 
 async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -232,17 +313,18 @@ async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAUL
     Informs users sending photos, videos, voice notes, stickers, or audio
     that only text and documents (.txt, .docx, .epub, .pdf) are supported.
     """
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="media_message"):
         return
     if not await enforce_user_access(update, context, action_label="media_message"):
         return
-    if update.message:
-        await update.message.reply_text(
+    message = update.message or update.effective_message
+    if message:
+        await _safe_reply_md(
+            message,
             "⚠️ *Unsupported Media Type*\n\n"
             "I can only process documents in `.txt`, `.docx`, `.epub`, or `.pdf` format, "
             "or plain text messages for direct translation.\n\n"
             "Please send a document file (.txt, .docx, .epub, .pdf) as an uncompressed attachment.",
-            parse_mode=ParseMode.MARKDOWN,
         )
 
 
@@ -252,10 +334,10 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     - Consumes active Owner/Admin ID prompts first.
     - Enforces Owner approval strictly before translation or splitting.
     """
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="text_message"):
         return
 
-    message = update.message
+    message = update.message or update.effective_message
     if not message or not message.text:
         return
 
@@ -419,14 +501,15 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     preview = (raw_text[:120] + "...") if len(raw_text) > 120 else raw_text
-    clean_preview = preview.replace("*", "").replace("`", "").replace("_", "")
+    clean_preview = preview.replace("*", "").replace("`", "").replace("_", "").replace("\\", "").strip()
+    preview_line = f"_{clean_preview}_" if clean_preview else "`(text buffered)`"
 
-    await message.reply_text(
+    await _safe_reply_md(
+        message,
         f"📝 *Text Received:* ({len(raw_text):,} characters)\n"
-        f"_{clean_preview}_\n\n"
+        f"{preview_line}\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n\n"
         "Select an action to proceed:",
         reply_markup=reply_markup,
-        parse_mode=ParseMode.MARKDOWN,
     )
 

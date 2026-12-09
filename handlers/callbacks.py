@@ -397,12 +397,15 @@ async def handle_action_split(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    file_label = active_file.name if active_file else "Text Message"
+    file_label = (active_file.name if active_file else "Text Message").replace("`", "'")
     prompt_text = (
         f"✂️ *Choose Split Method for `{file_label}`:*\n\n"
         "• 🔢 *By Count:* Split by lines, paragraphs, pages, or chapters.\n"
         "• 💾 *By File Size:* Split by maximum size (e.g. `500KB`, `2MB`).\n\n"
         "Select your preferred method below:"
     )
-    await query.message.reply_text(prompt_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    try:
+        await query.message.reply_text(prompt_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        await query.message.reply_text(prompt_text.replace("*", "").replace("`", "").replace("_", ""), reply_markup=reply_markup)
 

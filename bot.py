@@ -23,7 +23,6 @@ import random
 import logging
 import threading
 import contextlib
-import http.server
 from pathlib import Path
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
@@ -106,6 +105,8 @@ from config import (
     get_backup_chat_id,
     set_backup_chat_id,
     save_backup_chat_id_to_env,
+    HealthCheckHandler,
+    start_health_server,
 )
 from services.database import (
     init_db,
@@ -589,48 +590,36 @@ def format_file_size(size_bytes: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Cloud Deployment (Render/Railway) Dummy Health Check Server
+# 3. Cloud Health Check (delegated to config.start_health_server) & Safe Markdown Helpers
 # ---------------------------------------------------------------------------
-class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
-    """Responds with 200 OK to satisfy Render/Railway Web Service health checks."""
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        owner_state = "Configured" if get_owner_id() is not None else "NOT_SET"
-        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state}\n".encode("utf-8")
-        self.wfile.write(body)
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        # Silence access logs to keep terminal and bot logs clean
-        pass
+def _strip_md_for_fallback(text: str) -> str:
+    return text.replace("*", "").replace("`", "").replace("_", "")
 
 
-def start_health_server():
-    """Starts a background HTTP health server if PORT environment variable is present."""
-    port_str = os.getenv("PORT")
-    if not port_str:
-        return
-
+async def _safe_reply_md(message, text: str, reply_markup=None):
+    """Sends a Markdown reply with automatic plain-text fallback on BadRequest."""
     try:
-        port = int(port_str)
-    except ValueError:
-        port = 8080
+        return await message.reply_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        return await message.reply_text(_strip_md_for_fallback(text), reply_markup=reply_markup)
 
-    def run_server():
-        try:
-            server = http.server.ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
-            logger.info(f"Cloud health check HTTP server listening on port {port}")
-            server.serve_forever()
-        except Exception as e:
-            logger.warning(f"Could not start cloud health server on port {port}: {e}")
 
-    server_thread = threading.Thread(target=run_server, daemon=True, name="HealthCheckServer")
-    server_thread.start()
+async def _safe_send_md(chat, text: str, reply_markup=None):
+    """Sends a Markdown chat message with automatic plain-text fallback on BadRequest."""
+    try:
+        return await chat.send_message(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        return await chat.send_message(_strip_md_for_fallback(text), reply_markup=reply_markup)
+
+
+async def _safe_edit_md(msg, text: str, reply_markup=None):
+    """Edits a Markdown message with automatic plain-text fallback on BadRequest."""
+    try:
+        return await msg.edit_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return msg
+        return await msg.edit_text(_strip_md_for_fallback(text), reply_markup=reply_markup)
 
 
 # ---------------------------------------------------------------------------
@@ -1345,7 +1334,8 @@ def build_language_keyboard(current_lang: str) -> InlineKeyboardMarkup:
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    if not user:
+    message = update.message or update.effective_message
+    if not user or not message:
         return
     if not await enforce_user_access(update, context, action_label="/start"):
         return
@@ -1363,6 +1353,15 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     elif is_bot_admin(user.id):
         admin_hint = "\n\n🛡 *Admin Control:* Send /admin to open your permitted Admin Portal."
 
+    group_hint = ""
+    chat = update.effective_chat
+    if chat and getattr(chat, "type", None) in ("group", "supergroup"):
+        if not _is_group_processing_permitted(chat):
+            group_hint = (
+                "\n\nℹ️ _Note: Group message/file processing is disabled. "
+                "Message me in private DM, or ask the Owner to enable this group in /admin._"
+            )
+
     welcome_text = (
         f"👋 *Welcome, {safe_name}!*\n\n"
         "I am your production-grade *Document Translation & File Splitting Bot*.\n\n"
@@ -1377,19 +1376,67 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "   — `.docx`: Split by paragraphs per file\n"
         "   — `.txt`: Split by lines per file\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n"
-        "Use /language to switch target language anytime."
+        "Use /language to switch target language or /help for all commands."
         f"{admin_hint}"
+        f"{group_hint}"
     )
     print(f"[*] Received /start from {safe_name} (ID: {user.id})")
-    try:
-        await update.message.reply_text(welcome_text, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await update.message.reply_text(welcome_text, parse_mode=None)
+    await _safe_reply_md(message, welcome_text)
+
+
+async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Shows available commands and usage instructions for approved users."""
+    user = update.effective_user
+    message = update.message or update.effective_message
+    if not user or not message:
+        return
+    if not await enforce_user_access(update, context, action_label="/help"):
+        return
+
+    session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
+    lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
+
+    help_text = (
+        "📖 *Bot Commands & Usage*\n\n"
+        "• Send any plain text → choose *Translate* or *Split*\n"
+        "• Upload `.txt`, `.docx`, `.epub`, or `.pdf` → choose *Translate* or *Split*\n"
+        "• /language — Switch target language (`" + lang_name + "`)\n"
+        "• /status — Check active status & language\n"
+        "• /start — Show welcome overview\n"
+    )
+    if is_owner(user.id):
+        help_text += "• /admin — Open Super Owner Control Panel\n"
+    elif is_bot_admin(user.id):
+        help_text += "• /admin — Open Bot Admin Portal\n"
+
+    await _safe_reply_md(message, help_text)
+
+
+async def unknown_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handles unrecognized slash commands instead of silently ignoring users."""
+    user = update.effective_user
+    message = update.message or update.effective_message
+    if not user or not message:
+        return
+    chat = update.effective_chat
+    if chat and getattr(chat, "type", None) in ("group", "supergroup"):
+        backup_id = str(get_backup_chat_id() or "")
+        if backup_id and str(getattr(chat, "id", "")) == backup_id:
+            return
+    if not await enforce_user_access(update, context, action_label="unknown_command"):
+        return
+    await _safe_reply_md(
+        message,
+        "ℹ️ Unknown command. Send any text or `.txt`/`.docx`/`.epub`/`.pdf` file to translate or split, "
+        "or use /help, /language, or /status.",
+    )
 
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    if not user:
+    message = update.message or update.effective_message
+    if not user or not message:
         return
     if not await enforce_user_access(update, context, action_label="/language"):
         return
@@ -1406,10 +1453,10 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             set_user_preferred_language(user.id, resolved)
             log_activity(user.id, "set_language", details=f"lang={resolved}", status="allowed")
             lang_label = SUPPORTED_LANGUAGES[resolved]
-            await update.message.reply_text(
+            await _safe_reply_md(
+                message,
                 f"✅ *Target language updated to `{lang_label}`!*\n\n"
                 "Any text or document you send/translate will now use this language.",
-                parse_mode=ParseMode.MARKDOWN,
             )
             return
 
@@ -1421,7 +1468,7 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"Currently selected: *{lang_label}*\n"
         "Choose a language below (or send `/language Tamil` / `/language zh-CN`):"
     )
-    await update.message.reply_text(prompt, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    await _safe_reply_md(message, prompt, reply_markup=reply_markup)
 
 
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1491,7 +1538,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                 "• Or enter a number (e.g. `500` for 500 KB)\n\n"
                 "_Please reply with your desired size._"
             )
-            await query.message.reply_text(size_prompt, parse_mode=ParseMode.MARKDOWN)
+            await _safe_reply_md(query.message, size_prompt)
         else:
             if active_file and active_file.name != "text_message.txt":
                 ext = active_file.ext.lower()
@@ -1505,7 +1552,7 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
                     prompt_text = "📝 *TXT Splitting by Lines*\n\nHow many lines per file? (e.g. `100`, `250`, `500`)\n_Reply with a positive whole number._"
             else:
                 prompt_text = "📝 *Text Splitting by Lines*\n\nHow many lines per part? (e.g. `10`, `50`, `100`)\n_Reply with a positive whole number._"
-            await query.message.reply_text(prompt_text, parse_mode=ParseMode.MARKDOWN)
+            await _safe_reply_md(query.message, prompt_text)
         return
 
     await query.answer("Unknown action.")
@@ -1528,9 +1575,9 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
     if session.active_text:
         await query.answer()
         raw_text = session.active_text
-        status_msg = await update.effective_chat.send_message(
+        status_msg = await _safe_send_md(
+            update.effective_chat,
             f"⏳ *Translating text to {lang_name}...*",
-            parse_mode=ParseMode.MARKDOWN,
         )
         try:
             loop = asyncio.get_running_loop()
@@ -1741,14 +1788,14 @@ async def handle_action_split(update: Update, context: ContextTypes.DEFAULT_TYPE
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    file_label = active_file.name if active_file else "Text Message"
+    file_label = (active_file.name if active_file else "Text Message").replace("`", "'")
     prompt_text = (
         f"✂️ *Choose Split Method for `{file_label}`:*\n\n"
         "• 🔢 *By Count:* Split by lines, paragraphs, pages, or chapters.\n"
         "• 💾 *By File Size:* Split by maximum size (e.g. `500KB`, `2MB`).\n\n"
         "Select an option below:"
     )
-    await query.message.reply_text(prompt_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    await _safe_reply_md(query.message, prompt_text, reply_markup=reply_markup)
 
 
 def _is_group_processing_permitted(chat) -> bool:
@@ -1778,10 +1825,78 @@ def _is_group_processing_permitted(chat) -> bool:
     return is_group_allowed(cid)
 
 
+def _is_direct_bot_interaction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Detects direct interactions in a group (document upload, reply to bot, or @bot mention)
+    while ignoring unrelated casual group chatter. Safe against MagicMock objects in tests.
+    """
+    msg = update.message or update.effective_message
+    if not msg:
+        return False
+    doc = getattr(msg, "document", None)
+    if doc is not None and isinstance(getattr(doc, "file_id", None), str):
+        return True
+
+    bot_obj = getattr(context, "bot", None) if context else None
+    bot_id = getattr(bot_obj, "id", None)
+    reply_msg = getattr(msg, "reply_to_message", None)
+    if isinstance(bot_id, int) and not isinstance(bot_id, bool) and reply_msg is not None:
+        reply_from = getattr(reply_msg, "from_user", None)
+        if getattr(reply_from, "id", None) == bot_id:
+            return True
+
+    bot_uname = getattr(bot_obj, "username", None)
+    if isinstance(bot_uname, str) and bot_uname:
+        tag = f"@{bot_uname.lower()}"
+        for field_name in ("text", "caption"):
+            val = getattr(msg, field_name, None)
+            if isinstance(val, str) and tag in val.lower():
+                return True
+    return False
+
+
+async def _ensure_group_or_direct_notice(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    action_label: str,
+) -> bool:
+    """
+    Permits private chats and Owner-enabled groups; on disabled groups, handles direct
+    interactions via mandatory access check + informative notice while staying silent on chatter.
+    """
+    chat = update.effective_chat
+    if _is_group_processing_permitted(chat):
+        return True
+
+    c_type = getattr(chat, "type", "private") if chat else "private"
+    if c_type not in ("group", "supergroup"):
+        return True
+
+    raw_cid = getattr(chat, "id", None)
+    backup_id = str(get_backup_chat_id() or "")
+    if backup_id and raw_cid is not None and str(raw_cid) == backup_id:
+        return False
+
+    if not _is_direct_bot_interaction(update, context):
+        return False
+
+    if not await enforce_user_access(update, context, action_label=action_label):
+        return False
+
+    msg = update.message or update.effective_message
+    if msg:
+        await _safe_reply_md(
+            msg,
+            "🔒 *Group Processing Disabled*\n\n"
+            "Please message me directly in private DM, or ask the Bot Owner to enable this group in `/admin` → *Group Management*.",
+        )
+    return False
+
+
 async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="upload_document"):
         return
-    message = update.message
+    message = update.message or update.effective_message
     if not message or not message.document:
         return
     user = update.effective_user
@@ -1793,24 +1908,25 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
 
     doc = message.document
     original_filename = doc.file_name or "document"
+    safe_label_name = original_filename.replace("`", "'")
     ext = os.path.splitext(original_filename)[1].lower()
 
     if ext not in SUPPORTED_EXTENSIONS:
         supported_str = ", ".join(f"`{e}`" for e in sorted(SUPPORTED_EXTENSIONS))
-        await message.reply_text(
+        await _safe_reply_md(
+            message,
             f"⚠️ *Unsupported File Format*\n\n"
-            f"Received: `{original_filename}`\n"
+            f"Received: `{safe_label_name}`\n"
             f"Supported formats: {supported_str}\n\n"
             "Please send a valid `.txt`, `.docx`, `.epub`, or `.pdf` file.",
-            parse_mode=ParseMode.MARKDOWN,
         )
         return
 
     if doc.file_size and doc.file_size > 20 * 1024 * 1024:
-        await message.reply_text(
-            f"⚠️ *File Too Large*\n\nThe file `{original_filename}` ({format_file_size(doc.file_size)}) "
+        await _safe_reply_md(
+            message,
+            f"⚠️ *File Too Large*\n\nThe file `{safe_label_name}` ({format_file_size(doc.file_size)}) "
             "exceeds Telegram's 20 MB bot download limit.\nPlease upload a smaller file.",
-            parse_mode=ParseMode.MARKDOWN,
         )
         return
 
@@ -1819,7 +1935,7 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
     temp_filename = f"temp_{user.id}_{timestamp}_{safe_name}"
     local_temp_path = os.path.join(TEMP_DIR, temp_filename)
 
-    status_msg = await message.reply_text("📥 *Downloading file asynchronously...*", parse_mode=ParseMode.MARKDOWN)
+    status_msg = await _safe_reply_md(message, "📥 *Downloading file asynchronously...*")
 
     try:
         tg_file = await doc.get_file()
@@ -1831,7 +1947,7 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
                 os.remove(local_temp_path)
             except OSError:
                 pass
-        await status_msg.edit_text("❌ *Failed to download file from Telegram.* Please try again.")
+        await _safe_edit_md(status_msg, "❌ *Failed to download file from Telegram.* Please try again.")
         return
 
     set_active_file(user.id, path=local_temp_path, name=original_filename, ext=ext)
@@ -1853,36 +1969,34 @@ async def document_upload_handler(update: Update, context: ContextTypes.DEFAULT_
     reply_markup = InlineKeyboardMarkup(keyboard)
     file_size_str = format_file_size(doc.file_size or 0)
     caption_text = (
-        f"📁 *Document Received:*\n`{original_filename}` ({file_size_str})\n\n"
+        f"📁 *Document Received:*\n`{safe_label_name}` ({file_size_str})\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n"
         "Select an action to proceed:"
     )
-    try:
-        await status_msg.edit_text(caption_text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
-    except BadRequest:
-        await status_msg.edit_text(caption_text, reply_markup=reply_markup, parse_mode=None)
+    await _safe_edit_md(status_msg, caption_text, reply_markup=reply_markup)
     print(f"[*] Document '{original_filename}' received from {user.first_name} - awaiting action")
 
 
 async def unsupported_media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="media_message"):
         return
     if not await enforce_user_access(update, context, action_label="media_message"):
         return
-    if update.message:
-        await update.message.reply_text(
+    message = update.message or update.effective_message
+    if message:
+        await _safe_reply_md(
+            message,
             "⚠️ *Unsupported Media Type*\n\n"
             "I process documents in `.txt`, `.docx`, `.epub`, or `.pdf` formats, "
             "or direct text messages for instant translation.\n\n"
             "Please send your file as an uncompressed document attachment.",
-            parse_mode=ParseMode.MARKDOWN,
         )
 
 
 async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_group_processing_permitted(update.effective_chat):
+    if not await _ensure_group_or_direct_notice(update, context, action_label="text_message"):
         return
-    message = update.message
+    message = update.message or update.effective_message
     if not message or not message.text:
         return
     user = update.effective_user
@@ -1904,19 +2018,19 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             split_mode, split_value = parse_split_input(raw_text, default_mode=getattr(session, "split_mode", "count"))
         except ValueError as err:
-            await message.reply_text(
+            await _safe_reply_md(
+                message,
                 f"⚠️ *Invalid input!*\n{err}\n\nPlease enter a number (e.g. `50`) or size (e.g. `500KB`, `2MB`).",
-                parse_mode=ParseMode.MARKDOWN,
             )
             return
 
         set_awaiting_split(user.id, False)
         active_file = get_valid_active_file(user.id)
         if not active_file:
-            await message.reply_text(
+            await _safe_reply_md(
+                message,
                 "⚠️ *Session Expired*\nYour uploaded document session has expired (files are stored for 30 mins). "
                 "Please upload your document again to proceed.",
-                parse_mode=ParseMode.MARKDOWN,
             )
             clear_active_file(user.id, remove_file=False)
             return
@@ -1926,9 +2040,10 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         else:
             split_desc = f"chunks of {split_value}"
 
-        status_msg = await message.reply_text(
-            f"✂️ *Splitting `{active_file.name}` ({split_desc})...*\nPlease wait...",
-            parse_mode=ParseMode.MARKDOWN,
+        safe_active_name = active_file.name.replace("`", "'")
+        status_msg = await _safe_reply_md(
+            message,
+            f"✂️ *Splitting `{safe_active_name}` ({split_desc})...*\nPlease wait...",
         )
 
         generated_parts = []
@@ -1946,9 +2061,9 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             )
 
             total_parts = len(generated_parts)
-            await status_msg.edit_text(
+            await _safe_edit_md(
+                status_msg,
                 f"📤 *Generated {total_parts} part(s). Transmitting files...*",
-                parse_mode=ParseMode.MARKDOWN,
             )
 
             for idx, part_path in enumerate(generated_parts, start=1):
@@ -1964,9 +2079,9 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 if idx < total_parts:
                     await asyncio.sleep(0.3)
 
-            await update.effective_chat.send_message(
+            await _safe_send_md(
+                update.effective_chat,
                 f"✅ *Splitting Completed!*\nSent {total_parts} file part(s).",
-                parse_mode=ParseMode.MARKDOWN,
             )
             try:
                 bot_inst = context.bot if context and context.bot else getattr(update, "_bot", None)
@@ -2026,15 +2141,16 @@ async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     preview = (raw_text[:120] + "...") if len(raw_text) > 120 else raw_text
-    clean_preview = preview.replace("*", "").replace("`", "").replace("_", "")
+    clean_preview = preview.replace("*", "").replace("`", "").replace("_", "").replace("\\", "").strip()
+    preview_line = f"_{clean_preview}_" if clean_preview else "`(text buffered)`"
 
-    await message.reply_text(
+    await _safe_reply_md(
+        message,
         f"📝 *Text Received:* ({len(raw_text):,} characters)\n"
-        f"_{clean_preview}_\n\n"
+        f"{preview_line}\n\n"
         f"🌐 *Target Language:* `{lang_name}`\n\n"
         "Select an action to proceed:",
         reply_markup=reply_markup,
-        parse_mode=ParseMode.MARKDOWN,
     )
 
 
@@ -2110,7 +2226,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         "• Choose **Translate** or **Split** directly from the interactive buttons!"
     )
 
-    await chat.send_message(status_text, parse_mode=ParseMode.MARKDOWN)
+    await _safe_send_md(chat, status_text)
 
 
 # ---------------------------------------------------------------------------
@@ -2138,6 +2254,7 @@ def create_application():
 
     # Commands
     app.add_handler(CommandHandler("start", start_handler))
+    app.add_handler(CommandHandler("help", help_handler))
     app.add_handler(CommandHandler("language", language_handler))
     app.add_handler(CommandHandler("status", status_handler))
     app.add_handler(CommandHandler("admin", admin_panel_handler))
@@ -2168,13 +2285,16 @@ def create_application():
     # Unsupported Media Filter
     app.add_handler(
         MessageHandler(
-            filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.Sticker.ALL,
+            filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.Sticker.ALL,
             unsupported_media_handler,
         )
     )
 
     # Text Messages
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
+
+    # Unrecognized slash commands (must come after all CommandHandlers)
+    app.add_handler(MessageHandler(filters.COMMAND, unknown_command_handler))
 
     # Error Handler
     app.add_error_handler(error_handler)

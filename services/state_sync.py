@@ -1,3 +1,4 @@
+import atexit
 import hashlib
 import hmac
 import io
@@ -452,79 +453,104 @@ def restore_snapshot_into_db(db_path: str, payload: Dict[str, Any]) -> bool:
         conn.close()
 
 
+def _tg_fetch_pinned_snapshot_with_status(
+    chat_id: str, max_attempts: int = 3
+) -> Tuple[bool, Optional[Tuple[int, Dict[str, Any]]]]:
+    """
+    Reads pinned state backup document from a Telegram chat with transient retries.
+    Returns `(network_ok, (msg_id, payload) | None)` so callers can distinguish
+    cleanly-empty chats from transient Telegram API/network failures.
+    """
+    if not BOT_TOKEN or not chat_id:
+        return True, None
+    for attempt in range(max_attempts):
+        try:
+            r = _http.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getChat",
+                params={"chat_id": chat_id},
+                timeout=12,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                if not data.get("ok"):
+                    return True, None
+                pinned = data.get("result", {}).get("pinned_message")
+                if not isinstance(pinned, dict):
+                    return True, None
+                doc = pinned.get("document")
+                caption = pinned.get("caption") or ""
+                if not isinstance(doc, dict):
+                    return True, None
+                if doc.get("file_name") != SNAPSHOT_FILENAME and STATE_TAG not in caption:
+                    return True, None
+                msg_id = int(pinned["message_id"])
+                file_id = doc.get("file_id")
+                if not file_id:
+                    return True, None
+
+                rf = _http.get(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
+                    params={"file_id": file_id},
+                    timeout=12,
+                )
+                if rf.status_code != 200 or not rf.json().get("ok"):
+                    if attempt < max_attempts - 1 and rf.status_code >= 500:
+                        time.sleep(0.5 * (attempt + 1))
+                        continue
+                    return False, None
+                file_path = rf.json().get("result", {}).get("file_path")
+                if not file_path:
+                    return True, None
+
+                dl = _http.get(
+                    f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
+                    timeout=20,
+                )
+                if dl.status_code != 200:
+                    if attempt < max_attempts - 1 and dl.status_code >= 500:
+                        time.sleep(0.5 * (attempt + 1))
+                        continue
+                    return False, None
+
+                decoded = verify_and_decode_state_bytes(dl.content)
+                if decoded is None:
+                    return True, None
+                return True, (msg_id, decoded)
+
+            if r.status_code in (400, 401, 403, 404):
+                return True, None
+        except Exception as exc:
+            logger.debug(f"Could not inspect pinned snapshot for target {chat_id} (attempt {attempt + 1}): {exc}")
+        if attempt < max_attempts - 1:
+            time.sleep(0.5 * (attempt + 1))
+    return False, None
+
+
 def _tg_fetch_pinned_snapshot(chat_id: str) -> Optional[Tuple[int, Dict[str, Any]]]:
     """Reads pinned state backup document from a Telegram chat if present and HMAC-valid."""
-    if not BOT_TOKEN or not chat_id:
-        return None
-    try:
-        r = _http.get(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/getChat",
-            params={"chat_id": chat_id},
-            timeout=12,
-        )
-        if r.status_code != 200:
-            return None
-        data = r.json()
-        if not data.get("ok"):
-            return None
-        pinned = data.get("result", {}).get("pinned_message")
-        if not isinstance(pinned, dict):
-            return None
-        doc = pinned.get("document")
-        caption = pinned.get("caption") or ""
-        if not isinstance(doc, dict):
-            return None
-        if doc.get("file_name") != SNAPSHOT_FILENAME and STATE_TAG not in caption:
-            return None
-        msg_id = int(pinned["message_id"])
-        file_id = doc.get("file_id")
-        if not file_id:
-            return None
-
-        rf = _http.get(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-            params={"file_id": file_id},
-            timeout=12,
-        )
-        if rf.status_code != 200 or not rf.json().get("ok"):
-            return None
-        file_path = rf.json().get("result", {}).get("file_path")
-        if not file_path:
-            return None
-
-        dl = _http.get(
-            f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}",
-            timeout=20,
-        )
-        if dl.status_code != 200:
-            return None
-
-        decoded = verify_and_decode_state_bytes(dl.content)
-        if decoded is None:
-            return None
-        return msg_id, decoded
-    except Exception as exc:
-        logger.debug(f"Could not inspect pinned snapshot for target {chat_id}: {exc}")
-        return None
+    _, result = _tg_fetch_pinned_snapshot_with_status(chat_id, max_attempts=2)
+    return result
 
 
 def restore_cloud_state(db_path: str, force_enable: bool = False) -> bool:
     """
     Checks Telegram Cloud (Backup Group first, then Owner DM fallback) for the latest
     signed RBAC backup snapshot and restores it into local SQLite.
-    Safe against overwriting newer local state.
+    Safe against overwriting newer local state or marking failed fetches as restored.
     """
     with _SYNC_LOCK:
-        _RESTORED_PATHS.add(db_path)
         if not is_cloud_sync_enabled(force_enable=force_enable):
             return False
 
         best_payload: Optional[Dict[str, Any]] = None
         best_ver = -1
         best_label = "none"
+        any_network_ok = False
 
         for cid, label in _get_candidate_chats():
-            found = _tg_fetch_pinned_snapshot(cid)
+            net_ok, found = _tg_fetch_pinned_snapshot_with_status(cid, max_attempts=3)
+            if net_ok:
+                any_network_ok = True
             if not found:
                 continue
             msg_id, payload = found
@@ -534,6 +560,9 @@ def restore_cloud_state(db_path: str, force_enable: bool = False) -> bool:
                 best_ver = ver
                 best_payload = payload
                 best_label = label
+
+        if any_network_ok:
+            _RESTORED_PATHS.add(db_path)
 
         if best_payload is None:
             return False
@@ -589,97 +618,124 @@ def push_cloud_state(db_path: str, force_enable: bool = False) -> Tuple[bool, st
 
         pinned_id = _PINNED_MSG_MAP.get(target_cid)
         if pinned_id:
+            for attempt in range(2):
+                try:
+                    media_obj = json.dumps(
+                        {
+                            "type": "document",
+                            "media": "attach://doc",
+                            "caption": caption,
+                        }
+                    )
+                    r = _http.post(
+                        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageMedia",
+                        data={
+                            "chat_id": target_cid,
+                            "message_id": str(pinned_id),
+                            "media": media_obj,
+                        },
+                        files={"doc": (SNAPSHOT_FILENAME, io.BytesIO(signed_bytes), "application/json")},
+                        timeout=20,
+                    )
+                    resp_json = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+                    if r.status_code == 200 and resp_json.get("ok"):
+                        _LAST_SYNC_RESULT.update(
+                            {"status": "synced", "target": target_label, "version": ver, "updated_at": _utc_now_iso(), "error": ""}
+                        )
+                        return True, f"Cloud state v{ver} updated ({app_cnt} approved)."
+                    if r.status_code == 429:
+                        retry_after = min(10, int(resp_json.get("parameters", {}).get("retry_after", 2)))
+                        time.sleep(retry_after)
+                        continue
+                    desc = str(resp_json.get("description", r.text))
+                    if "message is not modified" in desc.lower():
+                        return True, f"Cloud state v{ver} already up to date."
+                    # Pinned message missing or not editable -> fall through to send+pin fresh snapshot
+                    logger.debug(f"editMessageMedia fallback for {target_label}: {desc}")
+                    _PINNED_MSG_MAP.pop(target_cid, None)
+                    break
+                except Exception as exc:
+                    logger.debug(f"editMessageMedia failed (attempt {attempt + 1}): {exc}")
+                    if attempt == 0:
+                        time.sleep(0.5)
+                        continue
+                    _PINNED_MSG_MAP.pop(target_cid, None)
+
+        for attempt in range(2):
             try:
-                media_obj = json.dumps(
-                    {
-                        "type": "document",
-                        "media": "attach://doc",
-                        "caption": caption,
-                    }
-                )
                 r = _http.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageMedia",
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
                     data={
                         "chat_id": target_cid,
-                        "message_id": str(pinned_id),
-                        "media": media_obj,
+                        "caption": caption,
+                        "disable_notification": "true",
                     },
-                    files={"doc": (SNAPSHOT_FILENAME, io.BytesIO(signed_bytes), "application/json")},
+                    files={"document": (SNAPSHOT_FILENAME, io.BytesIO(signed_bytes), "application/json")},
                     timeout=20,
                 )
                 resp_json = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                if r.status_code == 200 and resp_json.get("ok"):
-                    _LAST_SYNC_RESULT.update(
-                        {"status": "synced", "target": target_label, "version": ver, "updated_at": _utc_now_iso(), "error": ""}
-                    )
-                    return True, f"Cloud state v{ver} updated ({app_cnt} approved)."
-                desc = str(resp_json.get("description", r.text))
-                if "message is not modified" in desc.lower():
-                    return True, f"Cloud state v{ver} already up to date."
-                # Pinned message missing or not editable -> fall through to send+pin fresh snapshot
-                logger.debug(f"editMessageMedia fallback for {target_label}: {desc}")
-                _PINNED_MSG_MAP.pop(target_cid, None)
+                if r.status_code == 429 and attempt == 0:
+                    retry_after = min(10, int(resp_json.get("parameters", {}).get("retry_after", 2)))
+                    time.sleep(retry_after)
+                    continue
+                if r.status_code != 200 or not resp_json.get("ok"):
+                    err_desc = str(resp_json.get("description", r.text))
+                    if r.status_code >= 500 and attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    _LAST_SYNC_RESULT.update({"status": "error", "target": target_label, "error": err_desc[:120]})
+                    return False, f"Cloud sync upload failed: {err_desc}"
+
+                new_msg_id = int(resp_json["result"]["message_id"])
+                _PINNED_MSG_MAP[target_cid] = new_msg_id
+
+                # Pin silently so next startup can fetch it via getChat().pinned_message
+                rp = _http.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
+                    data={
+                        "chat_id": target_cid,
+                        "message_id": str(new_msg_id),
+                        "disable_notification": "true",
+                    },
+                    timeout=12,
+                )
+                if rp.status_code != 200 or not rp.json().get("ok"):
+                    logger.warning(f"Uploaded cloud snapshot to {target_label}, but pin failed: {rp.text[:160]}")
+
+                _LAST_SYNC_RESULT.update(
+                    {"status": "synced", "target": target_label, "version": ver, "updated_at": _utc_now_iso(), "error": ""}
+                )
+                return True, f"Cloud state v{ver} pinned ({app_cnt} approved)."
             except Exception as exc:
-                logger.debug(f"editMessageMedia failed, falling back to send+pin: {exc}")
-                _PINNED_MSG_MAP.pop(target_cid, None)
-
-        try:
-            r = _http.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-                data={
-                    "chat_id": target_cid,
-                    "caption": caption,
-                    "disable_notification": "true",
-                },
-                files={"document": (SNAPSHOT_FILENAME, io.BytesIO(signed_bytes), "application/json")},
-                timeout=20,
-            )
-            resp_json = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-            if r.status_code != 200 or not resp_json.get("ok"):
-                err_desc = str(resp_json.get("description", r.text))
-                _LAST_SYNC_RESULT.update({"status": "error", "target": target_label, "error": err_desc[:120]})
-                return False, f"Cloud sync upload failed: {err_desc}"
-
-            new_msg_id = int(resp_json["result"]["message_id"])
-            _PINNED_MSG_MAP[target_cid] = new_msg_id
-
-            # Pin silently so next startup can fetch it via getChat().pinned_message
-            rp = _http.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/pinChatMessage",
-                data={
-                    "chat_id": target_cid,
-                    "message_id": str(new_msg_id),
-                    "disable_notification": "true",
-                },
-                timeout=12,
-            )
-            if rp.status_code != 200 or not rp.json().get("ok"):
-                logger.warning(f"Uploaded cloud snapshot to {target_label}, but pin failed: {rp.text[:160]}")
-
-            _LAST_SYNC_RESULT.update(
-                {"status": "synced", "target": target_label, "version": ver, "updated_at": _utc_now_iso(), "error": ""}
-            )
-            return True, f"Cloud state v{ver} pinned ({app_cnt} approved)."
-        except Exception as exc:
-            err_str = str(exc)
-            _LAST_SYNC_RESULT.update({"status": "error", "target": target_label, "error": err_str[:120]})
-            logger.warning(f"Cloud state sync error: {exc}")
-            return False, f"Cloud sync failed: {err_str}"
+                err_str = str(exc)
+                if attempt == 0:
+                    time.sleep(1.0)
+                    continue
+                _LAST_SYNC_RESULT.update({"status": "error", "target": target_label, "error": err_str[:120]})
+                logger.warning(f"Cloud state sync error: {exc}")
+                return False, f"Cloud sync failed: {err_str}"
+        return False, "Cloud sync failed."
 
 
 def _sync_worker_loop() -> None:
     while True:
         _SYNC_EVENT.wait()
-        # Coalesce rapid successive DB updates into one clean upload
-        time.sleep(0.25)
+        # Brief coalesce so rapid successive RBAC edits batch cleanly without delaying persistence
+        time.sleep(0.05)
         _SYNC_EVENT.clear()
         with _WORKER_LOCK:
             db_path = _PENDING_DB_PATH
         if db_path:
-            try:
-                push_cloud_state(db_path)
-            except Exception as exc:
-                logger.warning(f"Background cloud state sync failed: {exc}")
+            for retry in range(3):
+                try:
+                    ok, msg = push_cloud_state(db_path)
+                    if ok:
+                        break
+                    logger.warning(f"Background cloud sync attempt {retry + 1}/3 failed: {msg}")
+                except Exception as exc:
+                    logger.warning(f"Background cloud state sync error (attempt {retry + 1}/3): {exc}")
+                if retry < 2:
+                    time.sleep(1.5 * (retry + 1))
         _FLUSH_DONE_EVENT.set()
 
 
@@ -704,6 +760,9 @@ def flush_state_sync(timeout: float = 4.0) -> None:
         return
     if _WORKER_STARTED and not _FLUSH_DONE_EVENT.is_set():
         _FLUSH_DONE_EVENT.wait(timeout=timeout)
+
+
+atexit.register(flush_state_sync)
 
 
 def get_sync_status_summary() -> Dict[str, Any]:

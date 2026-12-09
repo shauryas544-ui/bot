@@ -43,6 +43,8 @@ from config import (
 from services.database import init_db
 from handlers.commands import (
     start_handler,
+    help_handler,
+    unknown_command_handler,
     language_handler,
     status_handler,
     set_backup_group_handler,
@@ -165,6 +167,7 @@ def create_application():
 
     # 1. Command Handlers
     application.add_handler(CommandHandler("start", start_handler))
+    application.add_handler(CommandHandler("help", help_handler))
     application.add_handler(CommandHandler("language", language_handler))
     application.add_handler(CommandHandler("status", status_handler))
     application.add_handler(CommandHandler("admin", admin_panel_handler))
@@ -192,16 +195,19 @@ def create_application():
     # 3. File / Document Handler (.txt, .docx, .epub, .pdf)
     application.add_handler(MessageHandler(filters.Document.ALL, document_upload_handler))
 
-    # 4. Non-Document Media Handler (Photos, Videos, Audio, Voice, Stickers)
+    # 4. Non-Document Media Handler (Photos, Videos, Voice, Stickers)
     application.add_handler(
         MessageHandler(
-            filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.Sticker.ALL,
+            filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE | filters.AUDIO | filters.VOICE | filters.ANIMATION | filters.Sticker.ALL,
             unsupported_media_handler,
         )
     )
 
     # 5. Text Message Handler (split count input or plain text translation)
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
+
+    # 5b. Unrecognized slash commands (must come after all CommandHandlers)
+    application.add_handler(MessageHandler(filters.COMMAND, unknown_command_handler))
 
     # 6. Global Error Handler
     application.add_error_handler(error_handler)

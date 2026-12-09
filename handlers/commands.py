@@ -4,6 +4,7 @@ import logging
 from typing import Optional, Any
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 
 from config import (
@@ -18,6 +19,8 @@ from config import (
 from services.database import (
     is_owner,
     is_bot_admin,
+    is_group_allowed,
+    get_setting,
     get_user_preferred_language,
     set_user_preferred_language,
     upsert_group,
@@ -26,6 +29,14 @@ from services.database import (
 from services.access import enforce_user_access, escape_md
 
 logger = logging.getLogger("telegram_doc_bot.commands")
+
+
+async def _safe_reply_md(message, text: str, reply_markup=None):
+    try:
+        return await message.reply_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+    except BadRequest:
+        clean = text.replace("*", "").replace("`", "").replace("_", "")
+        return await message.reply_text(clean, reply_markup=reply_markup)
 
 
 def build_language_keyboard(current_lang: str) -> InlineKeyboardMarkup:
@@ -56,7 +67,8 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     /start: Verifies Owner approval first; initializes user session and displays welcome overview.
     """
     user = update.effective_user
-    if not user:
+    message = update.message or update.effective_message
+    if not user or not message:
         return
 
     if not await enforce_user_access(update, context, action_label="/start"):
@@ -75,6 +87,18 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     elif is_bot_admin(user.id):
         admin_hint = "\n\n🛡 *Admin Control:* Send /admin to open your permitted Admin Portal."
 
+    group_hint = ""
+    chat = update.effective_chat
+    if chat and getattr(chat, "type", None) in ("group", "supergroup"):
+        cid = getattr(chat, "id", None)
+        backup_id = str(get_backup_chat_id() or "")
+        if not (backup_id and cid is not None and str(cid) == backup_id):
+            if get_setting("allow_groups", "0") != "1" or not (isinstance(cid, int) and is_group_allowed(cid)):
+                group_hint = (
+                    "\n\nℹ️ _Note: Group message/file processing is disabled. "
+                    "Message me in private DM, or ask the Owner to enable this group in /admin._"
+                )
+
     welcome_text = (
         f"👋 *Welcome, {safe_first}!*\n\n"
         "I am your production-grade *Document Translation & File Splitting Bot*.\n\n"
@@ -89,11 +113,63 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "   — `.docx`: Split by paragraphs per file\n"
         "   — `.txt`: Split by lines per file\n\n"
         f"🌐 *Current Target Language:* `{lang_name}`\n"
-        "Use /language anytime to change your target language."
+        "Use /language anytime to change your target language or /help for commands."
         f"{admin_hint}"
+        f"{group_hint}"
     )
 
-    await update.message.reply_text(welcome_text, parse_mode=ParseMode.MARKDOWN)
+    await _safe_reply_md(message, welcome_text)
+
+
+async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    /help: Displays available commands and usage overview (approved users only).
+    """
+    user = update.effective_user
+    message = update.message or update.effective_message
+    if not user or not message:
+        return
+    if not await enforce_user_access(update, context, action_label="/help"):
+        return
+
+    session = get_user_session(user.id)
+    session.target_language = get_user_preferred_language(user.id)
+    lang_name = SUPPORTED_LANGUAGES.get(session.target_language, session.target_language)
+
+    help_text = (
+        "📖 *Bot Commands & Usage*\n\n"
+        "• Send any plain text → choose *Translate* or *Split*\n"
+        "• Upload `.txt`, `.docx`, `.epub`, or `.pdf` → choose *Translate* or *Split*\n"
+        "• /language — Switch target language (`" + lang_name + "`)\n"
+        "• /status — Check active status & language\n"
+        "• /start — Show welcome overview\n"
+    )
+    if is_owner(user.id):
+        help_text += "• /admin — Open Super Owner Control Panel\n"
+    elif is_bot_admin(user.id):
+        help_text += "• /admin — Open Bot Admin Portal\n"
+
+    await _safe_reply_md(message, help_text)
+
+
+async def unknown_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Responds to unrecognized slash commands instead of ignoring users silently."""
+    user = update.effective_user
+    message = update.message or update.effective_message
+    if not user or not message:
+        return
+    chat = update.effective_chat
+    if chat and getattr(chat, "type", None) in ("group", "supergroup"):
+        backup_id = str(get_backup_chat_id() or "")
+        if backup_id and str(getattr(chat, "id", "")) == backup_id:
+            return
+    if not await enforce_user_access(update, context, action_label="unknown_command"):
+        return
+    await _safe_reply_md(
+        message,
+        "ℹ️ Unknown command. Send any text or `.txt`/`.docx`/`.epub`/`.pdf` file to translate or split, "
+        "or use /help, /language, or /status.",
+    )
 
 
 async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -101,7 +177,8 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     /language: Presents an inline keyboard matrix to select target translation language (approved users only).
     """
     user = update.effective_user
-    if not user:
+    message = update.message or update.effective_message
+    if not user or not message:
         return
 
     if not await enforce_user_access(update, context, action_label="/language"):
@@ -119,10 +196,10 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             set_user_preferred_language(user.id, resolved)
             log_activity(user.id, "set_language", details=f"lang={resolved}", status="allowed")
             lang_label = SUPPORTED_LANGUAGES[resolved]
-            await update.message.reply_text(
+            await _safe_reply_md(
+                message,
                 f"✅ *Target language updated to `{lang_label}`!*\n\n"
                 "Any text or document you send/translate will now use this language.",
-                parse_mode=ParseMode.MARKDOWN,
             )
             return
 
@@ -135,10 +212,10 @@ async def language_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         "Choose a language below (or send `/language Tamil` / `/language zh-CN`):"
     )
 
-    await update.message.reply_text(
+    await _safe_reply_md(
+        message,
         prompt_text,
         reply_markup=reply_markup,
-        parse_mode=ParseMode.MARKDOWN,
     )
 
 

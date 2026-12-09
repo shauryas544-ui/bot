@@ -105,6 +105,46 @@ async def send_safe_message(bot, chat_id: int, text: str, reply_markup=None) -> 
         logger.debug(f"Could not deliver message to {chat_id}: {exc}")
 
 
+async def _reply_access_notice(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    md_text: str,
+    plain_text: str,
+) -> None:
+    """Delivers access denial or maintenance notices reliably via reply, plain fallback, or direct chat send."""
+    msg = update.effective_message
+    if msg:
+        try:
+            await msg.reply_text(md_text, parse_mode=ParseMode.MARKDOWN)
+            return
+        except BadRequest:
+            try:
+                await msg.reply_text(plain_text)
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    chat = update.effective_chat
+    if chat and hasattr(chat, "send_message"):
+        try:
+            await chat.send_message(md_text, parse_mode=ParseMode.MARKDOWN)
+            return
+        except BadRequest:
+            try:
+                await chat.send_message(plain_text)
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    bot_inst = getattr(context, "bot", None) if context else None
+    if bot_inst and chat:
+        await send_safe_message(bot_inst, chat.id, md_text)
+
+
 async def notify_owner_approval_request(
     bot,
     user,
@@ -239,17 +279,13 @@ async def enforce_user_access(
                 )
             except Exception:
                 pass
-        elif update.effective_message:
-            try:
-                await update.effective_message.reply_text(blocked_text, parse_mode=ParseMode.MARKDOWN)
-            except BadRequest:
-                await update.effective_message.reply_text(
-                    _to_plain_fallback(blocked_text, plain_contact, md_contact)
-                )
-            except Exception:
-                pass
-        elif update.effective_chat:
-            await send_safe_message(getattr(context, "bot", None), update.effective_chat.id, blocked_text)
+        else:
+            await _reply_access_notice(
+                update,
+                context,
+                blocked_text,
+                _to_plain_fallback(blocked_text, plain_contact, md_contact),
+            )
         return False
 
     # 3. Maintenance mode guard (allows Owner/Admins only if approved; blocks general usage cleanly)
@@ -268,15 +304,13 @@ async def enforce_user_access(
                 )
             except Exception:
                 pass
-        elif update.effective_message:
-            try:
-                await update.effective_message.reply_text(maint_text, parse_mode=ParseMode.MARKDOWN)
-            except BadRequest:
-                await update.effective_message.reply_text(
-                    _to_plain_fallback(maint_text, plain_contact, md_contact)
-                )
-            except Exception:
-                pass
+        else:
+            await _reply_access_notice(
+                update,
+                context,
+                maint_text,
+                _to_plain_fallback(maint_text, plain_contact, md_contact),
+            )
         return False
 
     # 4. Explicit Owner Approval Check (Group Admins and Bot Admins are NOT auto-approved for translation)
@@ -327,16 +361,13 @@ async def enforce_user_access(
             )
         except Exception:
             pass
-    elif update.effective_message:
-        try:
-            await update.effective_message.reply_text(deny_text, parse_mode=ParseMode.MARKDOWN)
-        except BadRequest:
-            await update.effective_message.reply_text(
-                _to_plain_fallback(deny_text, plain_contact, md_contact)
-            )
-    elif update.effective_chat:
-        bot_inst = getattr(context, "bot", None) if context else None
-        await send_safe_message(bot_inst, update.effective_chat.id, deny_text)
+    else:
+        await _reply_access_notice(
+            update,
+            context,
+            deny_text,
+            _to_plain_fallback(deny_text, plain_contact, md_contact),
+        )
 
     return False
 

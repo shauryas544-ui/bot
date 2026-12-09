@@ -24,6 +24,7 @@ logger = logging.getLogger("telegram_doc_bot.database")
 _DB_LOCK = threading.RLock()
 _ACTIVE_DB_PATH: Optional[str] = None
 _INITIALIZED_PATHS: set = set()
+_RESTORE_RETRY_PATHS: set = set()
 
 VALID_ADMIN_PERMISSIONS = (
     "can_view_users",
@@ -75,6 +76,7 @@ def set_db_path_for_tests(db_path: Optional[str]) -> None:
     with _DB_LOCK:
         _ACTIVE_DB_PATH = db_path
         _INITIALIZED_PATHS.clear()
+        _RESTORE_RETRY_PATHS.clear()
         if db_path:
             init_db(db_path)
 
@@ -224,17 +226,25 @@ def init_db(db_path: Optional[str] = None) -> None:
                     )
 
             _INITIALIZED_PATHS.add(target_path)
-            if _ACTIVE_DB_PATH is None:
-                try:
-                    restore_cloud_state(target_path)
-                except Exception as sync_err:
-                    logger.warning(f"Non-critical cloud state restore skipped: {sync_err}")
-            sync_owner_from_env(target_path)
         except Exception as exc:
             logger.error(f"Database initialization failed: {exc}", exc_info=True)
             raise
         finally:
             conn.close()
+
+        # Close DDL connection before running cloud restore & env sync to avoid open-conn WAL contention
+        if _ACTIVE_DB_PATH is None:
+            try:
+                from services.state_sync import _RESTORED_PATHS
+                restore_cloud_state(target_path)
+                if target_path in _RESTORED_PATHS:
+                    _RESTORE_RETRY_PATHS.discard(target_path)
+                else:
+                    _RESTORE_RETRY_PATHS.add(target_path)
+            except Exception as sync_err:
+                _RESTORE_RETRY_PATHS.add(target_path)
+                logger.warning(f"Non-critical cloud state restore skipped: {sync_err}")
+        sync_owner_from_env(target_path)
 
 
 def _checkpoint_wal(conn: sqlite3.Connection) -> None:
@@ -249,6 +259,17 @@ def _ensure_init() -> str:
     path = resolve_db_path()
     if path not in _INITIALIZED_PATHS:
         init_db(path)
+    elif _ACTIVE_DB_PATH is None and path in _RESTORE_RETRY_PATHS:
+        with _DB_LOCK:
+            if path in _RESTORE_RETRY_PATHS:
+                try:
+                    from services.state_sync import _RESTORED_PATHS
+                    restore_cloud_state(path)
+                    if path in _RESTORED_PATHS:
+                        _RESTORE_RETRY_PATHS.discard(path)
+                        sync_owner_from_env(path)
+                except Exception as sync_err:
+                    logger.debug(f"Deferred cloud state restore retry skipped: {sync_err}")
     return path
 
 

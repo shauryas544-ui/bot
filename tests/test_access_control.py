@@ -811,6 +811,123 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
                 if os.path.exists(wiped_cloud_db + ext):
                     os.remove(wiped_cloud_db + ext)
 
+    # 17. Single-approval guarantee + Markdown BadRequest fallback + help/unknown commands + failed restore guard
+    async def test_17_non_owner_single_approval_markdown_resilience_and_unknown_command(self):
+        from telegram.error import BadRequest
+        from services import state_sync
+        from handlers.commands import help_handler, unknown_command_handler
+
+        # First /start creates single pending request
+        upd = MagicMock()
+        upd.effective_user = _make_user(self.user_a, username="ravi", first_name="Ravi")
+        upd.effective_chat = _make_private_chat(self.user_a)
+        upd.message.text = "/start"
+        upd.message.reply_text = AsyncMock()
+        upd.effective_message = upd.message
+        ctx = MagicMock()
+        ctx.bot = self.bot_mock
+        ctx.bot.id = 8914441764
+        ctx.bot.username = "doc_trans_splitter_bot"
+
+        await standalone_bot.start_handler(upd, ctx)
+        self.assertEqual(self.bot_mock.send_message.await_count, 1)
+
+        # Owner approves user ONCE -> repeated interactions must NEVER trigger another approval request
+        approve_user(self.user_a, self.owner_id, username="ravi", first_name="Ravi")
+        self.bot_mock.send_message.reset_mock()
+
+        for _ in range(3):
+            upd.message.reply_text.reset_mock()
+            await standalone_bot.start_handler(upd, ctx)
+            self.assertIn("Welcome, Ravi", upd.message.reply_text.call_args[0][0])
+        self.assertEqual(self.bot_mock.send_message.await_count, 0)
+
+        # /help & unrecognized commands reply to approved users instead of staying silent
+        upd.message.reply_text.reset_mock()
+        await help_handler(upd, ctx)
+        self.assertIn("Bot Commands", upd.message.reply_text.call_args[0][0])
+
+        upd.message.text = "/unknown_cmd"
+        upd.message.reply_text.reset_mock()
+        await unknown_command_handler(upd, ctx)
+        self.assertIn("Unknown command", upd.message.reply_text.call_args[0][0])
+        upd.message.reply_text.reset_mock()
+        await standalone_bot.unknown_command_handler(upd, ctx)
+        self.assertIn("Unknown command", upd.message.reply_text.call_args[0][0])
+
+        # Edge-case text ("___" / "hello\\") + Telegram BadRequest fallback must never silently swallow reply
+        upd.message.text = "___"
+        upd.message.reply_text = AsyncMock(side_effect=[BadRequest("Can't parse entities"), MagicMock()])
+        upd.effective_message = upd.message
+        await standalone_bot.text_message_handler(upd, ctx)
+        self.assertEqual(upd.message.reply_text.await_count, 2)
+        self.assertEqual(config.get_user_session(self.user_a).active_text, "___")
+
+        # Verify transient restore failure does NOT falsely mark DB path as restored
+        saved_restored = set(state_sync._RESTORED_PATHS)
+        probe_db = os.path.join(TEMP_DIR, f"test_restore_fail_{int(time.time() * 1000)}.sqlite3")
+        try:
+            state_sync._RESTORED_PATHS.discard(probe_db)
+            with patch.object(state_sync, "_tg_fetch_pinned_snapshot_with_status", return_value=(False, None)):
+                ok = state_sync.restore_cloud_state(probe_db, force_enable=True)
+            self.assertFalse(ok)
+            self.assertNotIn(probe_db, state_sync._RESTORED_PATHS)
+        finally:
+            state_sync._RESTORED_PATHS.clear()
+            state_sync._RESTORED_PATHS.update(saved_restored)
+
+    # 18. Direct group interactions respond cleanly while casual group chatter & backup group stay silent
+    async def test_18_direct_group_interaction_responses_vs_silent_chatter(self):
+        group_id = -100333222111
+        set_setting("allow_groups", "0", self.owner_id)
+
+        ctx = MagicMock()
+        ctx.bot = self.bot_mock
+        ctx.bot.id = 8914441764
+        ctx.bot.username = "doc_trans_splitter_bot"
+
+        # 1) Unrelated casual text in disabled group stays silent
+        upd_chatter = MagicMock()
+        upd_chatter.effective_user = _make_user(self.user_b, first_name="Chatter")
+        upd_chatter.effective_chat = _make_group_chat(group_id, "Public Hangout")
+        upd_chatter.message.text = "hey guys how is everyone"
+        upd_chatter.message.caption = None
+        upd_chatter.message.document = None
+        upd_chatter.message.reply_to_message = None
+        upd_chatter.message.reply_text = AsyncMock()
+        upd_chatter.effective_message = upd_chatter.message
+        await standalone_bot.text_message_handler(upd_chatter, ctx)
+        upd_chatter.message.reply_text.assert_not_awaited()
+
+        # 2) Direct @bot mention by UNAPPROVED user in disabled group shows Approval Required & alerts Owner
+        upd_mention = MagicMock()
+        upd_mention.effective_user = _make_user(self.user_b, username="visitor_b", first_name="VisitorB")
+        upd_mention.effective_chat = _make_group_chat(group_id, "Public Hangout")
+        upd_mention.message.text = "@doc_trans_splitter_bot translate this"
+        upd_mention.message.caption = None
+        upd_mention.message.document = None
+        upd_mention.message.reply_to_message = None
+        upd_mention.message.reply_text = AsyncMock()
+        upd_mention.effective_message = upd_mention.message
+        await standalone_bot.text_message_handler(upd_mention, ctx)
+        upd_mention.message.reply_text.assert_awaited_once()
+        self.assertIn("Approval Required", upd_mention.message.reply_text.call_args[0][0])
+
+        # 3) Direct document upload by APPROVED user in disabled group gives helpful guidance instead of silence
+        approve_user(self.user_a, self.owner_id, username="ravi", first_name="Ravi")
+        upd_doc = MagicMock()
+        upd_doc.effective_user = _make_user(self.user_a, username="ravi", first_name="Ravi")
+        upd_doc.effective_chat = _make_group_chat(group_id, "Public Hangout")
+        upd_doc.message.text = None
+        upd_doc.message.caption = None
+        upd_doc.message.document = MagicMock(file_id="real_file_id_123", file_name="notes.txt")
+        upd_doc.message.reply_to_message = None
+        upd_doc.message.reply_text = AsyncMock()
+        upd_doc.effective_message = upd_doc.message
+        await standalone_bot.document_upload_handler(upd_doc, ctx)
+        upd_doc.message.reply_text.assert_awaited_once()
+        self.assertIn("Group Processing Disabled", upd_doc.message.reply_text.call_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()
