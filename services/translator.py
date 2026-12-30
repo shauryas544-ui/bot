@@ -32,7 +32,8 @@ logger = logging.getLogger("telegram_doc_bot.translator")
 
 _session_lock = threading.Lock()
 _last_request_time = 0.0
-_MIN_REQUEST_INTERVAL = 0.025  # Balanced ~40 req/s cap to prevent Google 429 bans on shared cloud IPs
+_rate_limit_until = 0.0
+_MIN_REQUEST_INTERVAL = 0.055  # Balanced ~18 req/s cap to prevent Google 429 bans on shared cloud IPs
 
 # Persistent HTTP Session with bounded connection pooling
 _http_session = requests.Session()
@@ -53,9 +54,18 @@ WEB_USER_AGENTS = [
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
 ]
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad\ufeff]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad\ufeff\ud800-\udfff]")
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _STRICT_DELIM_SPLIT_RE = re.compile(r"\n*[⟦【]\s*§\s*[⟧】]\n*")
+_LIGATURE_TABLE = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\ufb05": "st",
+    "\ufb06": "st",
+})
 _MAX_URLENCODED_BYTES = 14000
 _MYMEMORY_ERROR_MARKERS = (
     "MYMEMORY WARNING",
@@ -89,10 +99,26 @@ def _get_web_headers() -> Dict[str, str]:
 
 
 def _clean_control_chars(text: str) -> str:
-    """Strip invisible PDF/document control characters that trigger 400 errors or truncation."""
+    """Strips invisible control characters, lone UTF-16 surrogates, and PDF ligatures safely."""
     if not text:
         return ""
-    return _CONTROL_CHAR_RE.sub("", text)
+    cleaned = _CONTROL_CHAR_RE.sub("", text).translate(_LIGATURE_TABLE)
+    return cleaned.encode("utf-8", "ignore").decode("utf-8", "ignore")
+
+
+def _safe_urlencode(params: Any) -> str:
+    """Safely UTF-8 encodes query/form parameters without ever raising UnicodeEncodeError on surrogates."""
+    if isinstance(params, dict):
+        cleaned = {
+            k: (_clean_control_chars(v) if isinstance(v, str) else v)
+            for k, v in params.items()
+        }
+    else:
+        cleaned = [
+            (k, _clean_control_chars(v) if isinstance(v, str) else v)
+            for k, v in params
+        ]
+    return urllib.parse.urlencode(cleaned, encoding="utf-8", errors="ignore")
 
 
 def _has_translatable_letters(text: str) -> bool:
@@ -100,15 +126,22 @@ def _has_translatable_letters(text: str) -> bool:
     return any(ch.isalpha() for ch in text)
 
 
+def _note_rate_limit(cooldown: float = 0.8) -> None:
+    """Signals all worker threads to pause briefly after upstream HTTP 429 / throttling."""
+    global _rate_limit_until
+    with _session_lock:
+        _rate_limit_until = max(_rate_limit_until, time.time() + max(0.2, cooldown))
+
+
 def _throttle_request() -> None:
-    """Enforce thread-safe rate spacing without blocking other threads while sleeping."""
+    """Enforce thread-safe rate spacing & adaptive 429 backoff without blocking other threads while sleeping."""
     global _last_request_time
     sleep_needed = 0.0
     with _session_lock:
         now = time.time()
-        target_time = max(now, _last_request_time + _MIN_REQUEST_INTERVAL)
-        sleep_needed = target_time - now
-        _last_request_time = target_time
+        earliest = max(now, _last_request_time + _MIN_REQUEST_INTERVAL, _rate_limit_until)
+        sleep_needed = earliest - now
+        _last_request_time = earliest
 
     if sleep_needed > 0:
         time.sleep(sleep_needed)
@@ -285,7 +318,13 @@ def _contains_foreign_script_runs(text: str, target_lang: str) -> bool:
         return False
     if expected == "latin":
         return any(len(tok) >= 1 for tok in foreign_tokens)
-    return len(foreign_tokens) >= 2 or any(len(tok) >= 3 for tok in foreign_tokens)
+    meaningful = [
+        tok for tok in foreign_tokens
+        if not (tok.isascii() and tok.isupper() and len(tok) <= 5)
+    ]
+    if not meaningful:
+        return False
+    return len(meaningful) >= 2 or any(len(tok) >= 3 for tok in meaningful)
 
 
 def _text_definitely_foreign_to_target(text: str, target_lang: str) -> bool:
@@ -315,11 +354,19 @@ def _text_definitely_foreign_to_target(text: str, target_lang: str) -> bool:
     return (target_letters == 0 and foreign_letters >= 3) or _contains_foreign_script_runs(cleaned, target_lang)
 
 
-def _is_valid_translation_result(res: Optional[str]) -> bool:
+def _is_valid_translation_result(res: Optional[str], source_text: str = "") -> bool:
     if not res or not isinstance(res, str) or not res.strip():
         return False
     upper = res.upper()
-    return not any(marker in upper for marker in _MYMEMORY_ERROR_MARKERS)
+    if any(marker in upper for marker in _MYMEMORY_ERROR_MARKERS):
+        return False
+    low = res.lstrip().lower()
+    src_low = (source_text or "").lower()
+    if low.startswith(("<!doctype html", "<html", "<!html")) and "<html" not in src_low:
+        return False
+    if "our systems have detected unusual traffic" in low and "unusual traffic" not in src_low:
+        return False
+    return True
 
 
 def _guess_mymemory_source(text: str, mm_target: str) -> Optional[str]:
@@ -411,7 +458,7 @@ def _translate_single_chunk_raw(
         return cached, True
 
     # Guard against oversized inputs exceeding reliable single-call character or URL-encoded byte window
-    post_body = urllib.parse.urlencode({"q": clean_text})
+    post_body = _safe_urlencode({"q": clean_text})
     if len(clean_text) > MAX_CHUNK_CHARS or len(post_body) > _MAX_URLENCODED_BYTES:
         safe_chars = MAX_CHUNK_CHARS
         if len(post_body) > _MAX_URLENCODED_BYTES and len(clean_text) > 0:
@@ -447,11 +494,13 @@ def _translate_single_chunk_raw(
             _throttle_request()
             c5_chrome_url = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={source_lang}&tl={target_lang}"
             resp = _http_session.post(c5_chrome_url, data=post_body, headers=_get_web_headers(), timeout=15)
-            if resp.status_code == 200:
+            if resp.status_code in (429, 503):
+                _note_rate_limit(0.8 + 0.4 * attempt)
+            elif resp.status_code == 200:
                 c5_data = resp.json()
                 if isinstance(c5_data, list) and len(c5_data) > 0:
                     parsed = _parse_clients5_entry(c5_data[0])
-                    if parsed is not None and _is_valid_translation_result(parsed[0]):
+                    if parsed is not None and _is_valid_translation_result(parsed[0], clean_text):
                         result_text, detected_sl = parsed
                         break
         except Exception as exc:
@@ -463,13 +512,15 @@ def _translate_single_chunk_raw(
             _throttle_request()
             at_url = f"https://translate.googleapis.com/translate_a/single?client=at&sl={source_lang}&tl={target_lang}&dt=t"
             resp = _http_session.post(at_url, data=post_body, headers=_get_android_headers(), timeout=15)
-            if resp.status_code == 200:
+            if resp.status_code in (429, 503):
+                _note_rate_limit(0.8 + 0.4 * attempt)
+            elif resp.status_code == 200:
                 data = resp.json()
                 if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
                     parts = [p[0] for p in data[0] if p and len(p) > 0 and p[0]]
                     if parts:
                         cand = "".join(parts)
-                        if _is_valid_translation_result(cand):
+                        if _is_valid_translation_result(cand, clean_text):
                             det = data[2] if len(data) > 2 and isinstance(data[2], str) else None
                             result_text, detected_sl = cand, det
                             break
@@ -482,11 +533,13 @@ def _translate_single_chunk_raw(
             _throttle_request()
             c5_at_url = f"https://clients5.google.com/translate_a/t?client=at&sl={source_lang}&tl={target_lang}"
             resp = _http_session.post(c5_at_url, data=post_body, headers=_get_android_headers(), timeout=15)
-            if resp.status_code == 200:
+            if resp.status_code in (429, 503):
+                _note_rate_limit(0.8 + 0.4 * attempt)
+            elif resp.status_code == 200:
                 c5_data = resp.json()
                 if isinstance(c5_data, list) and len(c5_data) > 0:
                     parsed = _parse_clients5_entry(c5_data[0])
-                    if parsed is not None and _is_valid_translation_result(parsed[0]):
+                    if parsed is not None and _is_valid_translation_result(parsed[0], clean_text):
                         result_text, detected_sl = parsed
                         break
         except Exception as exc:
@@ -499,13 +552,15 @@ def _translate_single_chunk_raw(
                 _throttle_request()
                 gtx_url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={source_lang}&tl={target_lang}&dt=t"
                 resp = _http_session.post(gtx_url, data=post_body, headers=_get_web_headers(), timeout=12)
-                if resp.status_code == 200:
+                if resp.status_code in (429, 503):
+                    _note_rate_limit(1.0 + 0.5 * attempt)
+                elif resp.status_code == 200:
                     data = resp.json()
                     if data and isinstance(data, list) and len(data) > 0 and isinstance(data[0], list):
                         parts = [p[0] for p in data[0] if p and len(p) > 0 and p[0]]
                         if parts:
                             cand = "".join(parts)
-                            if _is_valid_translation_result(cand):
+                            if _is_valid_translation_result(cand, clean_text):
                                 det = data[2] if len(data) > 2 and isinstance(data[2], str) else None
                                 result_text, detected_sl = cand, det
                                 break
@@ -519,9 +574,12 @@ def _translate_single_chunk_raw(
                 _throttle_request()
                 translator = GoogleTranslator(source=source_lang, target=target_lang)
                 translated = translator.translate(clean_text)
-                if _is_valid_translation_result(translated):
+                if _is_valid_translation_result(translated, clean_text):
                     result_text, detected_sl = translated, None
                     break
+            except TooManyRequests as tmr:
+                _note_rate_limit(1.5)
+                last_exception = tmr
             except Exception as exc:
                 last_exception = exc
                 logger.debug(f"GoogleTranslator fallback failed on attempt {attempt + 1}: {exc}")
@@ -539,7 +597,7 @@ def _translate_single_chunk_raw(
                     _throttle_request()
                     mm = MyMemoryTranslator(source=mm_source, target=mm_target)
                     mm_res = mm.translate(clean_text)
-                    if _is_valid_translation_result(mm_res):
+                    if _is_valid_translation_result(mm_res, clean_text):
                         result_text, detected_sl = mm_res, None
                         break
             except Exception as mm_err:
@@ -550,6 +608,44 @@ def _translate_single_chunk_raw(
             backoff_sleep = min(0.35 * (2 ** attempt) + random.uniform(0.05, 0.25), 3.5)
             time.sleep(backoff_sleep)
 
+    # Sub-chunk sentence rescue when a large block failed all engines or came back truncated
+    def _should_subchunk_rescue(src_s: str, res_s: Optional[str]) -> bool:
+        if len(src_s) <= 450 or ("⟦§⟧" in src_s or "【§】" in src_s):
+            return False
+        if res_s is None:
+            return True
+        src_alpha = sum(1 for c in src_s if c.isalpha())
+        res_alpha = sum(1 for c in res_s if c.isalpha())
+        tgt_base = target_lang.lower().split("-")[0]
+        if src_alpha >= 220 and tgt_base not in ("zh", "ja", "ko") and res_alpha < max(15, int(src_alpha * 0.12)):
+            return True
+        return False
+
+    if _should_subchunk_rescue(clean_text, result_text):
+        sub_chunks, sub_seps = split_text_with_separators(clean_text, max_chars=450)
+        if len(sub_chunks) > 1:
+            rescued_parts: List[str] = []
+            any_ok = False
+            all_ok = True
+            for sc in sub_chunks:
+                t_sc, ok_sc = _translate_single_chunk_raw(
+                    sc,
+                    target_lang=target_lang,
+                    source_lang=source_lang,
+                    retries=max(2, retries - 1),
+                    _allow_mixed_recovery=_allow_mixed_recovery,
+                )
+                rescued_parts.append(t_sc)
+                if ok_sc:
+                    any_ok = True
+                else:
+                    all_ok = False
+            if any_ok:
+                joined_rescue = rescued_parts[0] + "".join(s + p for s, p in zip(sub_seps, rescued_parts[1:]))
+                if all_ok and not (not _allow_mixed_recovery and _output_needs_individual_retry(clean_text, joined_rescue, target_lang)):
+                    _put_into_cache(clean_text, target_lang, source_lang, joined_rescue)
+                return joined_rescue, all_ok
+
     if result_text is None:
         logger.warning(f"Translation engines exhausted after {retries} attempts, preserving source text. Error: {last_exception}")
         return text, False
@@ -559,7 +655,9 @@ def _translate_single_chunk_raw(
         if recovered is not None:
             result_text = recovered
 
-    _put_into_cache(clean_text, target_lang, source_lang, result_text)
+    # Avoid caching unrecovered/untranslated raw results when _allow_mixed_recovery=False
+    if _allow_mixed_recovery or not _output_needs_individual_retry(clean_text, result_text, target_lang):
+        _put_into_cache(clean_text, target_lang, source_lang, result_text)
     return result_text, True
 
 
@@ -658,12 +756,13 @@ def _maybe_recover_mixed_language(
     same_text = translated_text.strip() == source_text.strip()
     det_same_as_target = bool(norm_det and norm_det == norm_tgt_base)
 
-    # Also catch cases where detected_sl != target_lang OR same_text happened, yet foreign script remains
+    # Trigger mixed-language recovery whenever meaningful foreign script remains in the output
+    # OR when a same-script Latin block came back completely unchanged with multiple clauses/lines.
     has_foreign = _contains_foreign_script_runs(translated_text, target_lang)
     expected = _TARGET_EXPECTED_SCRIPT.get(target_lang.lower())
 
     needs_check = False
-    if has_foreign and (same_text or det_same_as_target):
+    if has_foreign:
         needs_check = True
     elif expected == "latin" and same_text and len(source_text) > 12:
         # e.g., "Bonjour! This is mixed English and French. Merci beaucoup!" -> sl=en == tl=en
@@ -678,7 +777,7 @@ def _maybe_recover_mixed_language(
         return None
 
     # Split into fine units preserving exact separators: newlines first, then sentence punctuation
-    tokens = re.split(r"(\r?\n+|(?<=[.!?।！？])\s+)", source_text)
+    tokens = re.split(r"(\r?\n+|(?<=[.!?])\s+|(?<=[।！？])\s*)", source_text)
     unit_indices: List[int] = []
     unit_texts: List[str] = []
     for idx, tok in enumerate(tokens):
@@ -689,13 +788,32 @@ def _maybe_recover_mixed_language(
             unit_texts.append(tok)
 
     if len(unit_texts) > 1:
-        # Translate all units in one multi-q batch call first (Google auto-detects per q!)
-        batch_res = _translate_batch_native_api(unit_texts, target_lang=target_lang, source_lang="auto", retries=2)
-        if not batch_res or len(batch_res) != len(unit_texts):
-            batch_res = [
-                _translate_single_chunk_raw(ut, target_lang=target_lang, source_lang="auto", retries=2, _allow_mixed_recovery=False)[0]
-                for ut in unit_texts
-            ]
+        # Translate all units in bounded multi-q batches (Google auto-detects per q cleanly)
+        batch_res: List[str] = []
+        sub_grp: List[str] = []
+        sub_bytes = 0
+        for ut in unit_texts:
+            u_b = len(_safe_urlencode({"q": ut}))
+            if sub_grp and (len(sub_grp) >= 25 or sub_bytes + u_b > 8000):
+                part_res = _translate_batch_native_api(sub_grp, target_lang=target_lang, source_lang="auto", retries=2)
+                if not part_res or len(part_res) != len(sub_grp):
+                    part_res = [
+                        _translate_single_chunk_raw(x, target_lang=target_lang, source_lang="auto", retries=2, _allow_mixed_recovery=False)[0]
+                        for x in sub_grp
+                    ]
+                batch_res.extend(part_res)
+                sub_grp = []
+                sub_bytes = 0
+            sub_grp.append(ut)
+            sub_bytes += u_b
+        if sub_grp:
+            part_res = _translate_batch_native_api(sub_grp, target_lang=target_lang, source_lang="auto", retries=2)
+            if not part_res or len(part_res) != len(sub_grp):
+                part_res = [
+                    _translate_single_chunk_raw(x, target_lang=target_lang, source_lang="auto", retries=2, _allow_mixed_recovery=False)[0]
+                    for x in sub_grp
+                ]
+            batch_res.extend(part_res)
         # Second pass for any single sentence that still mixes scripts internally
         final_units: List[str] = []
         for u_src, u_tr in zip(unit_texts, batch_res):
@@ -728,43 +846,48 @@ def _translate_single_chunk(text: str, target_lang: str, source_lang: str = "aut
 _REAL_TRANSLATE_SINGLE_CHUNK = _translate_single_chunk
 
 
-def _output_needs_individual_retry(orig: str, trans: str, target_lang: str) -> bool:
+def _output_needs_individual_retry(
+    orig: str,
+    trans: str,
+    target_lang: str,
+    detected_sl: Optional[str] = None,
+) -> bool:
     """
     Detects when a batched segment came back broken, untranslated in a foreign script,
     or kept foreign clauses due to mixed scripts / DELIM corruption.
     """
-    if not _is_valid_translation_result(trans):
+    if not _is_valid_translation_result(trans, orig):
         return True
     norm_tgt = normalize_language_code(target_lang)
     base_tgt = norm_tgt.lower().split("-")[0]
 
     # If translation is identical to source despite clearly foreign content -> retry/recover
     if trans.strip() == orig.strip():
+        if detected_sl:
+            det_base = normalize_language_code(detected_sl).lower().split("-")[0]
+            if det_base and det_base != "auto" and det_base != base_tgt:
+                return True
         if _text_definitely_foreign_to_target(orig, norm_tgt):
             return True
         if base_tgt == "en" and re.search(r"[À-ÿ¿¡ß]", orig):
             return True
         return False
 
-    # Check when output retained an incompatible non-target non-Latin script (e.g. DELIM left Japanese untranslated for EN/HI)
+    # Check when output retained an incompatible non-target script (e.g. mixed clauses or DELIM leak)
     expected = _TARGET_EXPECTED_SCRIPT.get(norm_tgt.lower())
-    if expected == "latin" and _contains_foreign_script_runs(trans, norm_tgt):
-        return True
-    if expected and expected != "latin" and _contains_foreign_script_runs(trans, norm_tgt):
+    if expected and _contains_foreign_script_runs(trans, norm_tgt):
         return True
     return False
 
 
-def _translate_batch_native_api(
+def _translate_batch_native_with_sl(
     texts: List[str],
     target_lang: str,
     source_lang: str = "auto",
     retries: int = 3,
-) -> Optional[List[str]]:
+) -> Optional[List[Tuple[str, Optional[str]]]]:
     """
-    Uses Google clients5 native multi-'q' POST API to translate multiple segments in one request
-    with guaranteed 1-to-1 positional output and zero delimiter mangling.
-    Returns None if unavailable or count mismatches so caller can safely fall back.
+    Uses Google clients5 native multi-'q' POST API returning `[(translated_text, detected_sl), ...]`.
     """
     if not texts:
         return []
@@ -774,7 +897,7 @@ def _translate_batch_native_api(
     if source_lang.lower() == "auto":
         source_lang = "auto"
     cleaned_inputs = [_clean_control_chars(t).strip() for t in texts]
-    payload = urllib.parse.urlencode([("q", t) for t in cleaned_inputs])
+    payload = _safe_urlencode([("q", t) for t in cleaned_inputs])
 
     endpoints = [
         (f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={source_lang}&tl={target_lang}", _get_web_headers),
@@ -786,28 +909,47 @@ def _translate_batch_native_api(
             try:
                 _throttle_request()
                 resp = _http_session.post(url, data=payload, headers=hdr_fn(), timeout=15)
+                if resp.status_code in (429, 503):
+                    _note_rate_limit(0.8 + 0.4 * attempt)
+                    continue
                 if resp.status_code != 200:
                     continue
                 data = resp.json()
                 if not isinstance(data, list) or len(data) != len(texts):
                     continue
-                parsed_out: List[str] = []
+                parsed_out: List[Tuple[str, Optional[str]]] = []
                 valid = True
-                for item in data:
+                for src_in, item in zip(cleaned_inputs, data):
                     parsed_item = _parse_clients5_entry(item)
-                    if parsed_item is None or not _is_valid_translation_result(parsed_item[0]):
+                    if parsed_item is None or not _is_valid_translation_result(parsed_item[0], src_in):
                         valid = False
                         break
-                    parsed_out.append(parsed_item[0])
+                    parsed_out.append(parsed_item)
                 if valid and len(parsed_out) == len(texts):
                     return parsed_out
             except Exception as exc:
                 logger.debug(f"Native multi-q batch attempt {attempt + 1} failed: {exc}")
 
         if attempt < retries - 1:
-            time.sleep(min(0.3 * (2 ** attempt) + random.uniform(0.05, 0.2), 2.0))
+            time.sleep(min(0.35 * (2 ** attempt) + random.uniform(0.05, 0.2), 2.5))
 
     return None
+
+
+def _translate_batch_native_api(
+    texts: List[str],
+    target_lang: str,
+    source_lang: str = "auto",
+    retries: int = 3,
+) -> Optional[List[str]]:
+    """
+    Uses Google clients5 native multi-'q' POST API to translate multiple segments in one request
+    with guaranteed 1-to-1 positional output and zero delimiter mangling.
+    """
+    res = _translate_batch_native_with_sl(texts, target_lang=target_lang, source_lang=source_lang, retries=retries)
+    if res is None:
+        return None
+    return [item[0] for item in res]
 
 
 def split_text_with_separators(text: str, max_chars: int = MAX_CHUNK_CHARS) -> Tuple[List[str], List[str]]:
@@ -854,7 +996,7 @@ def split_text_with_separators(text: str, max_chars: int = MAX_CHUNK_CHARS) -> T
             _emit(w_chunk, next_sep)
 
     def _split_sentences(line: str, first_sep: str) -> None:
-        sentences = re.split(r"(?<=[.!?]) +", line)
+        sentences = re.split(r"(?<=[.!?।！？])\s+", line)
         sent_chunk = ""
         next_sep = first_sep
         for sent in sentences:
@@ -1017,7 +1159,7 @@ def translate_batch(
 
     for idx in uncached_indices:
         cleaned = _clean_control_chars(texts[idx]).strip()
-        enc_bytes = len(urllib.parse.urlencode({"q": cleaned}))
+        enc_bytes = len(_safe_urlencode({"q": cleaned}))
         if len(cleaned) > effective_max_chars or enc_bytes > _MAX_URLENCODED_BYTES:
             safe_limit = effective_max_chars
             if enc_bytes > _MAX_URLENCODED_BYTES and len(cleaned) > 0:
@@ -1039,7 +1181,7 @@ def translate_batch(
     for entry in expanded_entries:
         _, _, c_txt = entry
         t_len = len(c_txt)
-        t_bytes = len(urllib.parse.urlencode({"q": c_txt}))
+        t_bytes = len(_safe_urlencode({"q": c_txt}))
 
         if t_len >= effective_max_chars or t_bytes >= _MAX_URLENCODED_BYTES:
             if curr_batch:
@@ -1100,13 +1242,13 @@ def translate_batch(
 
         # Path 1: Native multi-q batch API (zero delimiter corruption)
         if is_real_engine:
-            native_parts = _translate_batch_native_api(
+            native_pairs = _translate_batch_native_with_sl(
                 texts_only, target_lang=target_lang, source_lang=source_lang
             )
-            if native_parts is not None and len(native_parts) == len(items):
+            if native_pairs is not None and len(native_pairs) == len(items):
                 out_list: List[Tuple[int, int, str]] = []
-                for (o_idx, s_idx, o_txt), part in zip(items, native_parts):
-                    if _output_needs_individual_retry(o_txt, part, target_lang):
+                for (o_idx, s_idx, o_txt), (part, det_sl) in zip(items, native_pairs):
+                    if _output_needs_individual_retry(o_txt, part, target_lang, detected_sl=det_sl):
                         t_single, ok_single = _translate_single_chunk_raw(
                             o_txt, target_lang=target_lang, source_lang=source_lang
                         )
@@ -1114,7 +1256,8 @@ def translate_batch(
                             _put_into_cache(o_txt, target_lang, source_lang, t_single)
                         out_list.append((o_idx, s_idx, t_single))
                     else:
-                        _put_into_cache(o_txt, target_lang, source_lang, part)
+                        if part.strip() != o_txt.strip() or not _output_needs_individual_retry(o_txt, part, target_lang, detected_sl=det_sl):
+                            _put_into_cache(o_txt, target_lang, source_lang, part)
                         out_list.append((o_idx, s_idx, part))
                 return out_list
 
@@ -1867,13 +2010,27 @@ def translate_epub(
     target_lang = normalize_language_code(target_lang)
     try:
         book = epub.read_epub(input_path)
-    except Exception as exc:
-        raise ValueError(f"Corrupted or invalid EPUB document: {exc}")
+    except Exception as first_err:
+        try:
+            book = epub.read_epub(input_path, options={"ignore_ncx": True})
+        except Exception:
+            raise ValueError(f"Corrupted or invalid EPUB document: {first_err}")
 
-    doc_items = [item for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)]
+    seen_doc_ids = set()
+    doc_items = []
+    for item in list(book.get_items_of_type(ebooklib.ITEM_DOCUMENT)) + list(book.get_items()):
+        fname = str(getattr(item, "file_name", "") or "").lower()
+        is_doc = (
+            item.get_type() == ebooklib.ITEM_DOCUMENT
+            or fname.endswith((".xhtml", ".html", ".htm"))
+        )
+        if is_doc and id(item) not in seen_doc_ids:
+            seen_doc_ids.add(id(item))
+            doc_items.append(item)
+
     chapter_items = [
         item for item in doc_items
-        if not (item.file_name.endswith("nav.xhtml") and not item.is_chapter())
+        if not (str(getattr(item, "file_name", "")).endswith("nav.xhtml") and not item.is_chapter())
     ]
     nav_only_items = [item for item in doc_items if item not in chapter_items]
     if not chapter_items:
@@ -1885,7 +2042,10 @@ def translate_epub(
     if len(valid_items) == 0:
         _sanitize_epub_book(book, target_lang)
         with safe_lxml_scope():
-            epub.write_epub(output_path, book)
+            try:
+                epub.write_epub(output_path, book)
+            except Exception:
+                epub.write_epub(output_path, book, options={"epub3_landmark": False, "epub3_pages": False})
         if progress_callback:
             progress_callback(100, "Translation completed!")
         return output_path
@@ -1901,6 +2061,7 @@ def translate_epub(
         "span", "em", "strong", "b", "i", "a", "u", "small", "big",
         "font", "cite", "q", "mark", "s", "del", "ins", "sub", "sup",
     }
+    inline_void_tags = {"br", "wbr"}
     target_tag_names = block_tags_for_inline_merge | inline_phrasing_tags | {
         "body", "div", "section", "article", "aside", "header", "footer", "main", "nav", "title", "pre",
     }
@@ -1963,22 +2124,33 @@ def translate_epub(
                     units.append(("tag", tag, txt.strip(), None))
                 continue
 
-            # If this is a block element containing ONLY simple inline phrasing tags (no <br>, <img>, blocks),
-            # serialize inline tags cleanly so the entire sentence translates coherently.
+            # If this is a block element containing ONLY inline phrasing tags and/or <br>/<wbr>,
+            # serialize markers cleanly so sentences translate holistically instead of fragmenting.
             if tag.name in block_tags_for_inline_merge:
                 all_desc_tags = tag.find_all(True)
-                only_inline = all(d.name in inline_phrasing_tags for d in all_desc_tags)
-                if only_inline and all_desc_tags:
+                only_inline = all(d.name in (inline_phrasing_tags | inline_void_tags) for d in all_desc_tags)
+                direct_children = list(tag.children)
+                no_nested_void = not any(
+                    getattr(ch, "name", None) in inline_phrasing_tags and ch.find(list(inline_void_tags))
+                    for ch in direct_children
+                )
+                if only_inline and all_desc_tags and no_nested_void:
                     inline_map: Dict[int, Any] = {}
+                    br_map: Dict[int, Any] = {}
                     empty_anchors: List[Any] = []
                     parts_buf: List[str] = []
                     idx_counter = 0
-                    direct_children = list(tag.children)
+                    br_counter = 0
 
                     for c_pos, ch in enumerate(direct_children):
+                        ch_name = getattr(ch, "name", None)
                         if type(ch) is NavigableString:
                             parts_buf.append(str(ch))
-                        elif getattr(ch, "name", None) in inline_phrasing_tags:
+                        elif ch_name in inline_void_tags:
+                            parts_buf.append(f" <b{br_counter}/> ")
+                            br_map[br_counter] = ch
+                            br_counter += 1
+                        elif ch_name in inline_phrasing_tags:
                             inner_txt = ch.get_text()
                             if inner_txt and inner_txt.strip():
                                 stripped_in = inner_txt.strip()
@@ -1997,12 +2169,12 @@ def translate_epub(
                                 empty_anchors.append(ch)
 
                     serialized = " ".join("".join(parts_buf).split()).strip()
-                    if serialized and idx_counter > 0:
+                    if serialized and (idx_counter > 0 or br_counter > 0):
                         for d in all_desc_tags:
                             claimed_descendant_ids.add(id(d))
-                        units.append(("inline_block", tag, serialized, (inline_map, empty_anchors)))
+                        units.append(("inline_block", tag, serialized, (inline_map, br_map, empty_anchors)))
                         continue
-                    elif serialized and not inline_map and not empty_anchors:
+                    elif serialized and not inline_map and not br_map and not empty_anchors:
                         for d in all_desc_tags:
                             claimed_descendant_ids.add(id(d))
                         units.append(("tag", tag, serialized, None))
@@ -2033,8 +2205,11 @@ def translate_epub(
                 progress_batch_callback=on_chapter_batch,
             )
 
-            marker_re = re.compile(r"<\s*i\s*(\d+)\s*>(.*?)<\s*/\s*i\s*\1\s*>", re.DOTALL | re.IGNORECASE)
-            stray_marker_re = re.compile(r"<\s*/?\s*i\s*\d+\s*>", re.IGNORECASE)
+            token_re = re.compile(
+                r"<\s*i\s*(\d+)\s*>(.*?)<\s*/\s*i\s*\1\s*>|<\s*b\s*(\d+)\s*/?\s*>",
+                re.DOTALL | re.IGNORECASE,
+            )
+            stray_marker_re = re.compile(r"<\s*(?:/?\s*i|b)\s*\d+\s*/?\s*>", re.IGNORECASE)
 
             for (u_type, elem, _, meta), trans in zip(units, translated_texts):
                 safe_trans = _sanitize_xml_text(trans)
@@ -2043,12 +2218,19 @@ def translate_epub(
                 if u_type == "tag":
                     elem.string = safe_trans
                 elif u_type == "inline_block":
-                    inline_map, empty_anchors = meta
-                    matches = list(marker_re.finditer(safe_trans))
-                    expected_keys = set(inline_map.keys())
-                    matched_keys = {int(m.group(1)) for m in matches}
+                    inline_map, br_map, empty_anchors = meta
+                    matches = list(token_re.finditer(safe_trans))
+                    expected_inline = set(inline_map.keys())
+                    expected_br = set(br_map.keys())
+                    matched_inline_list = [int(m.group(1)) for m in matches if m.group(1) is not None]
+                    matched_br_list = [int(m.group(3)) for m in matches if m.group(3) is not None]
 
-                    if expected_keys == matched_keys and len(matches) == len(expected_keys):
+                    if (
+                        expected_inline == set(matched_inline_list)
+                        and len(matched_inline_list) == len(expected_inline)
+                        and expected_br == set(matched_br_list)
+                        and len(matched_br_list) == len(expected_br)
+                    ):
                         elem.clear()
                         for anc in empty_anchors:
                             elem.append(anc)
@@ -2058,10 +2240,14 @@ def translate_epub(
                                 plain_seg = stray_marker_re.sub("", safe_trans[cursor:m.start()])
                                 if plain_seg:
                                     elem.append(NavigableString(plain_seg))
-                            k_idx = int(m.group(1))
-                            inline_el = inline_map[k_idx]
-                            _set_leaf_inline_text(inline_el, m.group(2))
-                            elem.append(inline_el)
+                            if m.group(1) is not None:
+                                k_idx = int(m.group(1))
+                                inline_el = inline_map[k_idx]
+                                _set_leaf_inline_text(inline_el, m.group(2))
+                                elem.append(inline_el)
+                            else:
+                                br_idx = int(m.group(3))
+                                elem.append(br_map[br_idx])
                             cursor = m.end()
                         if cursor < len(safe_trans):
                             tail_seg = stray_marker_re.sub("", safe_trans[cursor:])
@@ -2110,12 +2296,34 @@ def translate_epub(
 
     _sanitize_epub_book(book, target_lang)
 
+    # Ensure no empty-body XHTML doc crashes ebooklib/lxml during epub.write_epub
+    for doc_it in doc_items:
+        try:
+            body_bytes = doc_it.get_body_content() if hasattr(doc_it, "get_body_content") else b""
+            if not body_bytes or not body_bytes.strip():
+                raw_doc = doc_it.get_content() or b""
+                s_doc = BeautifulSoup(raw_doc, "html.parser")
+                body_tag = s_doc.find("body")
+                if body_tag is not None:
+                    body_tag.append(s_doc.new_tag("p"))
+                    doc_it.set_content(str(s_doc).encode("utf-8"))
+        except Exception:
+            pass
+
     with safe_lxml_scope():
         try:
             epub.write_epub(output_path, book)
         except Exception as write_err:
             logger.warning(f"Standard write_epub failed ({write_err}), trying safe compatibility options...")
-            epub.write_epub(output_path, book, options={"epub3_landmark": False, "epub3_pages": False})
+            try:
+                epub.write_epub(output_path, book, options={"epub3_landmark": False, "epub3_pages": False})
+            except Exception as write_err2:
+                logger.warning(f"EPUB compat write_epub fallback retrying without NCX ({write_err2})...")
+                epub.write_epub(
+                    output_path,
+                    book,
+                    options={"epub3_landmark": False, "epub3_pages": False, "ignore_ncx": True},
+                )
 
     if progress_callback:
         progress_callback(100, "Translation completed!")
@@ -2172,7 +2380,7 @@ def translate_pdf(
     import pypdf
     target_lang = normalize_language_code(target_lang)
     try:
-        reader = pypdf.PdfReader(input_path)
+        reader = pypdf.PdfReader(input_path, strict=False)
     except Exception as exc:
         raise ValueError(f"Corrupted or invalid PDF document: {exc}")
 
@@ -2186,7 +2394,10 @@ def translate_pdf(
         except Exception as exc:
             raise ValueError(f"Unable to unlock encrypted PDF: {exc}")
 
-    total_pages = len(reader.pages)
+    try:
+        total_pages = len(reader.pages)
+    except Exception as exc:
+        raise ValueError(f"Unable to read PDF page tree: {exc}")
     if total_pages == 0:
         raise ValueError("The provided PDF has no pages.")
 
@@ -2195,15 +2406,16 @@ def translate_pdf(
 
     # Extract and normalize all page texts gracefully per page
     page_texts: List[Tuple[int, str]] = []
-    for i, page in enumerate(reader.pages, start=1):
+    for i in range(total_pages):
         try:
+            page = reader.pages[i]
             raw_page_txt = page.extract_text() or ""
         except Exception as page_err:
-            logger.warning(f"Skipping unreadable PDF page {i}: {page_err}")
+            logger.warning(f"Skipping unreadable PDF page {i + 1}: {page_err}")
             continue
         cleaned = _clean_pdf_page_text(raw_page_txt)
         if cleaned:
-            page_texts.append((i, cleaned))
+            page_texts.append((i + 1, cleaned))
 
     doc = docx.Document()
     doc.add_heading("Translated Document", level=0)

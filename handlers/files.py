@@ -177,6 +177,8 @@ async def safe_send_document_with_retry(
                     filename=filename,
                     caption=caption,
                     parse_mode=parse_mode,
+                    read_timeout=120,
+                    write_timeout=120,
                 )
             return
         except BadRequest as b_err:
@@ -188,6 +190,8 @@ async def safe_send_document_with_retry(
                             filename=filename,
                             caption=caption,
                             parse_mode=None,
+                            read_timeout=120,
+                            write_timeout=120,
                         )
                     return
                 except Exception:

@@ -280,6 +280,8 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
                             filename=out_filename,
                             caption=f"✅ *Translation Completed!*\n🌐 Language: {lang_name}",
                             parse_mode=ParseMode.MARKDOWN,
+                            read_timeout=120,
+                            write_timeout=120,
                         )
                     except BadRequest:
                         doc_file.seek(0)
@@ -288,6 +290,8 @@ async def handle_action_translate(update: Update, context: ContextTypes.DEFAULT_
                             filename=out_filename,
                             caption=f"✅ Translation Completed!\n🌐 Language: {lang_name}",
                             parse_mode=None,
+                            read_timeout=120,
+                            write_timeout=120,
                         )
                 sent = True
                 break

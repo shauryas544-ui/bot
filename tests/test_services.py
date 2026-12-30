@@ -964,6 +964,116 @@ class TestProgressTracking(unittest.TestCase):
                 if os.path.exists(p_f):
                     os.remove(p_f)
 
+    def test_surrogate_ligatures_mixed_partial_and_subchunk_rescue(self):
+        from services.translator import (
+            _clean_control_chars,
+            _safe_urlencode,
+            _maybe_recover_mixed_language,
+            _translate_single_chunk_raw,
+            clear_translation_cache,
+            _get_from_cache,
+        )
+        clear_translation_cache()
+
+        # 1. Lone surrogates + PDF ligatures never raise UnicodeEncodeError in urlencode
+        dirty = "Dif\ufb01cult o\ufb04ine \ud83d test text"
+        cleaned = _clean_control_chars(dirty)
+        self.assertEqual(cleaned, "Difficult offline  test text")
+        encoded = _safe_urlencode({"q": dirty})
+        self.assertIn("Difficult", encoded)
+
+        # 2. Mixed output triggers recovery even when detected_sl != target_lang & output != source
+        mixed_src = "यह हिंदी वाक्य है। However, this second English sentence stayed untranslated."
+        partial_tr = "यह हिंदी वाक्य है। However, this second English sentence stayed untranslated!"
+        with patch(
+            "services.translator._translate_batch_native_api",
+            return_value=["यह हिंदी वाक्य है।", "हालाँकि, यह दूसरा अंग्रेजी वाक्य अनुवादित हो गया।"],
+        ):
+            recovered = _maybe_recover_mixed_language(mixed_src, partial_tr, "en", "hi")
+        self.assertIsNotNone(recovered)
+        self.assertIn("हालाँकि, यह दूसरा अंग्रेजी वाक्य", recovered)
+
+        # 3. _allow_mixed_recovery=False must NOT poison cache with unrecovered mixed text
+        src_p = "Alpha English phrase untranslated."
+        with patch("services.translator._http_session.post") as mock_post, \
+             patch("services.translator.GoogleTranslator", side_effect=RuntimeError("skip")):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = [[src_p, "fr"]]
+            mock_post.return_value = resp
+            res_no_rec, ok_no_rec = _translate_single_chunk_raw(
+                src_p, target_lang="hi", _allow_mixed_recovery=False, retries=1
+            )
+            self.assertTrue(ok_no_rec)
+            self.assertIsNone(_get_from_cache(src_p, "hi", "auto"))
+
+        # 4. Large chunk (> 450 chars) rescues via sub-chunk sentence split when full-block call fails
+        long_block = " ".join(f"Sentence {i}: Reliable translation splits safely across paragraphs." for i in range(12))
+        call_lengths = []
+
+        def fake_post_short_only(url, data=None, headers=None, timeout=15):
+            import urllib.parse
+            q_val = urllib.parse.parse_qs(data).get("q", [""])[0]
+            call_lengths.append(len(q_val))
+            r = MagicMock()
+            if len(q_val) > 450:
+                r.status_code = 429
+            else:
+                r.status_code = 200
+                r.json.return_value = [[f"[hi] {q_val}", "en"]]
+            return r
+
+        with patch("services.translator._throttle_request"), \
+             patch("services.translator._note_rate_limit"), \
+             patch("services.translator._http_session.post", side_effect=fake_post_short_only), \
+             patch("services.translator.GoogleTranslator", side_effect=RuntimeError("skip")):
+            rescued, ok_r = _translate_single_chunk_raw(long_block, target_lang="hi", retries=1)
+        self.assertTrue(ok_r)
+        self.assertIn("[hi]", rescued)
+        self.assertTrue(any(l <= 450 for l in call_lengths))
+
+    @patch("services.translator._translate_single_chunk", side_effect=_mock_translate_chunk)
+    def test_epub_br_inline_merge_and_empty_body_safety(self, mock_translate):
+        from services.translator import clear_translation_cache
+        clear_translation_cache()
+        input_file = os.path.join(TEMP_DIR, "br_empty_input.epub")
+        output_file = os.path.join(TEMP_DIR, "br_empty_output.epub")
+
+        book = epub.EpubBook()
+        book.set_identifier("test-br-empty-epub")
+        book.set_title("Break & Blank Test")
+        book.set_language("en")
+
+        blank_doc = epub.EpubHtml(title="Blank", file_name="blank.xhtml", lang="en")
+        blank_doc.content = b"<html><head><title>Blank</title></head><body></body></html>"
+        c1 = epub.EpubHtml(title="Ch 1", file_name="c1.xhtml", lang="en")
+        c1.content = (
+            b"<html><body>"
+            b"<p>First line <b>bold</b>.<br/>Second line <i>italic</i>.</p>"
+            b"</body></html>"
+        )
+        book.add_item(blank_doc)
+        book.add_item(c1)
+        book.spine = ["nav", blank_doc, c1]
+        book.add_item(epub.EpubNcx())
+        book.add_item(epub.EpubNav())
+        epub.write_epub(input_file, book, options={"epub3_pages": False})
+
+        try:
+            res_path = translate_epub(input_file, output_file, target_lang="hi")
+            self.assertTrue(os.path.exists(res_path))
+            read_b = epub.read_epub(res_path)
+            c1_out = next(d for d in read_b.get_items_of_type(ebooklib.ITEM_DOCUMENT) if d.file_name == "c1.xhtml")
+            html_out = c1_out.get_content().decode("utf-8")
+            self.assertIn("[hi] First line", html_out)
+            self.assertIn("<br", html_out)
+            self.assertIn("<b>bold</b>", html_out)
+            self.assertIn("<i>italic</i>", html_out)
+        finally:
+            for p_f in (input_file, output_file):
+                if os.path.exists(p_f):
+                    os.remove(p_f)
+
 
 if __name__ == "__main__":
     unittest.main()
