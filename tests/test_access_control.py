@@ -928,6 +928,90 @@ class TestOwnerAccessControlSystem(unittest.IsolatedAsyncioTestCase):
         upd_doc.message.reply_text.assert_awaited_once()
         self.assertIn("Group Processing Disabled", upd_doc.message.reply_text.call_args[0][0])
 
+    # 19. Render cloud webhook ingress & health check verification
+    async def test_19_webhook_handler_auth_and_update_queue(self):
+        import asyncio
+        import http.server
+        import json
+        import threading
+        import urllib.request
+        import urllib.error
+        from telegram import Bot
+
+        wh_path = config.get_webhook_path("unit_tok_wh_123")
+        wh_secret = config.get_webhook_secret_token("unit_tok_wh_123")
+
+        loop = asyncio.get_running_loop()
+        fake_app = MagicMock()
+        fake_app.update_queue = asyncio.Queue()
+        fake_app.bot = Bot(token="123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), config.HealthCheckHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            config._configure_webhook_runtime(app=fake_app, loop=loop, path=wh_path, secret=wh_secret, mode="webhook")
+
+            # GET / health check reports active webhook mode
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                health_body = resp.read().decode("utf-8")
+                self.assertIn("webhook", health_body.lower())
+
+            # Wrong path -> 404
+            req_404 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/wrong_hook",
+                data=b'{"update_id":1}',
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": wh_secret},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_404:
+                urllib.request.urlopen(req_404, timeout=5)
+            self.assertEqual(ctx_404.exception.code, 404)
+
+            # Wrong secret -> 403
+            req_403 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/{wh_path}",
+                data=b'{"update_id":1}',
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": "wrong_secret"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                urllib.request.urlopen(req_403, timeout=5)
+            self.assertEqual(ctx_403.exception.code, 403)
+
+            # Valid secret & Telegram update -> 200 + enqueued onto update_queue
+            upd_payload = json.dumps({
+                "update_id": 98765,
+                "message": {
+                    "message_id": 10,
+                    "date": 1700000000,
+                    "chat": {"id": self.user_a, "type": "private", "first_name": "Ravi"},
+                    "from": {"id": self.user_a, "is_bot": False, "first_name": "Ravi"},
+                    "text": "/start",
+                },
+            }).encode("utf-8")
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/{wh_path}",
+                data=upd_payload,
+                method="POST",
+                headers={"Content-Type": "application/json", "X-Telegram-Bot-Api-Secret-Token": wh_secret},
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
+                self.assertEqual(resp_ok.status, 200)
+
+            await asyncio.sleep(0.05)
+            queued = fake_app.update_queue.get_nowait()
+            self.assertEqual(queued.update_id, 98765)
+            self.assertEqual(queued.effective_user.id, self.user_a)
+            self.assertEqual(queued.effective_message.text, "/start")
+        finally:
+            config._configure_webhook_runtime(mode="polling")
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

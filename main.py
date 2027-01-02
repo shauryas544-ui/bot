@@ -39,6 +39,7 @@ from config import (
     cleanup_expired_temp_files,
     start_health_server,
     verify_telegram_token,
+    run_bot_with_cloud_support,
 )
 from services.database import init_db
 from handlers.commands import (
@@ -266,10 +267,10 @@ def main() -> None:
     print("=" * 70 + "\n")
 
     logger.info(f"Bot configured with token: {mask_token(BOT_TOKEN)}")
-    logger.info("Starting bot polling loop...")
+    logger.info("Starting bot runtime...")
 
     try:
-        app.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
+        run_bot_with_cloud_support(app)
     except InvalidToken:
         print(
             "\n" + "=" * 70 + "\n"

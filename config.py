@@ -1,6 +1,11 @@
 import os
 import re
 import time
+import json
+import hmac
+import hashlib
+import signal
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -377,22 +382,178 @@ TELEGRAM_MAX_MESSAGE_LENGTH = 4000
 
 
 # ---------------------------------------------------------------------------
-# Cloud Deployment (Render/Railway) Dummy Health Check Server
+# Cloud Deployment (Render/Railway) Unified Health Check & Webhook Ingress
 # ---------------------------------------------------------------------------
+_HEALTH_SERVER_LOCK = threading.Lock()
+_HEALTH_SERVER_STARTED = False
+_WEBHOOK_STATE_LOCK = threading.Lock()
+_WEBHOOK_READY_EVENT = threading.Event()
+_WEBHOOK_RUNTIME: Dict[str, object] = {
+    "mode": "polling",
+    "app": None,
+    "bot": None,
+    "loop": None,
+    "path": "",
+    "secret": "",
+}
+
+
+def get_public_webhook_base_url() -> Optional[str]:
+    """
+    Resolves HTTPS public base URL for cloud webhook mode (Render/Railway).
+    Returns None in local development, Background Workers, unit tests, or when USE_POLLING=1.
+    """
+    if os.getenv("USE_POLLING", "").strip() == "1":
+        return None
+    if os.getenv("TESTING") == "1" or "unittest" in sys.modules or "pytest" in sys.modules:
+        return None
+    raw = (
+        os.getenv("WEBHOOK_URL")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or os.getenv("RENDER_EXTERNAL_HOSTNAME")
+        or ""
+    ).strip().strip('"').strip("'").rstrip("/")
+    if not raw:
+        return None
+    if not raw.startswith(("http://", "https://")):
+        raw = f"https://{raw}"
+    if not raw.startswith("https://"):
+        return None
+    return raw
+
+
+def get_webhook_path(token: Optional[str] = None) -> str:
+    """Derives a deterministic secret-scoped URL path for Telegram webhook updates."""
+    tok = (token if token is not None else BOT_TOKEN) or ""
+    digest = hashlib.sha256(f"tg_doc_bot_wh_path:{tok}".encode("utf-8")).hexdigest()[:24]
+    return f"webhook/{digest}"
+
+
+def get_webhook_secret_token(token: Optional[str] = None) -> str:
+    """Derives a valid X-Telegram-Bot-Api-Secret-Token header secret [A-Za-z0-9_-]."""
+    tok = (token if token is not None else BOT_TOKEN) or ""
+    return hashlib.sha256(f"tg_doc_bot_wh_secret:{tok}".encode("utf-8")).hexdigest()[:48]
+
+
+def _configure_webhook_runtime(app=None, loop=None, path: str = "", secret: str = "", mode: str = "polling") -> None:
+    with _WEBHOOK_STATE_LOCK:
+        _WEBHOOK_RUNTIME["mode"] = mode
+        _WEBHOOK_RUNTIME["app"] = app
+        _WEBHOOK_RUNTIME["bot"] = getattr(app, "bot", None) if app is not None else None
+        _WEBHOOK_RUNTIME["loop"] = loop
+        _WEBHOOK_RUNTIME["path"] = path
+        _WEBHOOK_RUNTIME["secret"] = secret
+        if app is not None and loop is not None and mode == "webhook":
+            _WEBHOOK_READY_EVENT.set()
+        else:
+            _WEBHOOK_READY_EVENT.clear()
+
+
 class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
-    """Responds with 200 OK to satisfy Render/Railway Web Service health checks."""
+    """
+    Handles Render/Railway health checks (GET/HEAD) and incoming Telegram Webhook
+    updates (POST) on a single bound $PORT so sleeping Free instances auto-wake on messages.
+    """
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
+        with _WEBHOOK_STATE_LOCK:
+            mode = str(_WEBHOOK_RUNTIME.get("mode") or "polling")
         owner_state = "Configured" if get_owner_id() is not None else "NOT_SET"
         sync_state = "BackupGroup" if get_backup_chat_id() else ("OwnerCloudPin" if get_owner_id() is not None else "LocalOnly")
-        body = f"Telegram Bot is healthy and polling. | Owner: {owner_state} | Sync: {sync_state}\n".encode("utf-8")
+        body = f"Telegram Bot is healthy ({mode}). | Owner: {owner_state} | Sync: {sync_state}\n".encode("utf-8")
         self.wfile.write(body)
 
     def do_HEAD(self):
         self.send_response(200)
         self.end_headers()
+
+    def _send_status_plain(self, code: int, body: bytes = b"") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _drain_request_body(self, max_drain: int = 65536) -> None:
+        try:
+            clen = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            clen = 0
+        if 0 < clen <= max_drain:
+            try:
+                self.rfile.read(clen)
+            except Exception:
+                pass
+
+    def do_POST(self):
+        expected_path = ""
+        expected_secret = ""
+        with _WEBHOOK_STATE_LOCK:
+            expected_path = str(_WEBHOOK_RUNTIME.get("path") or "")
+            expected_secret = str(_WEBHOOK_RUNTIME.get("secret") or "")
+
+        if not expected_path:
+            tok = resolve_bot_token() if not BOT_TOKEN else BOT_TOKEN
+            if tok:
+                expected_path = get_webhook_path(tok)
+                expected_secret = get_webhook_secret_token(tok)
+
+        req_path = self.path.split("?", 1)[0].lstrip("/")
+        if not expected_path or not hmac.compare_digest(req_path, expected_path):
+            self._drain_request_body()
+            self._send_status_plain(404)
+            return
+
+        if expected_secret:
+            hdr_secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(hdr_secret, expected_secret):
+                self._drain_request_body()
+                self._send_status_plain(403)
+                return
+
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            content_len = -1
+        if content_len <= 0 or content_len > 5 * 1024 * 1024:
+            self._send_status_plain(400 if content_len <= 0 else 413)
+            return
+
+        raw_body = self.rfile.read(content_len)
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_status_plain(400)
+            return
+
+        # Wait briefly if the bot is finishing cold-start initialization (restore_cloud_state / setWebhook)
+        if not _WEBHOOK_READY_EVENT.wait(timeout=25.0):
+            self._send_status_plain(503)
+            return
+
+        with _WEBHOOK_STATE_LOCK:
+            app = _WEBHOOK_RUNTIME.get("app")
+            bot = _WEBHOOK_RUNTIME.get("bot")
+            loop = _WEBHOOK_RUNTIME.get("loop")
+
+        if app is None or bot is None or loop is None:
+            self._send_status_plain(503)
+            return
+
+        try:
+            from telegram import Update
+            upd = Update.de_json(payload, bot)
+            if upd is not None:
+                loop.call_soon_threadsafe(app.update_queue.put_nowait, upd)
+            self._send_status_plain(200, b"ok")
+        except RuntimeError:
+            self._send_status_plain(503)
+        except Exception as exc:
+            logger.warning(f"Webhook update parse/enqueue error: {exc}")
+            self._send_status_plain(500)
 
     def log_message(self, format, *args):
         # Silence access logs to keep terminal and bot logs clean
@@ -400,10 +561,16 @@ class HealthCheckHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def start_health_server():
-    """Starts a background HTTP health server if PORT environment variable is present."""
+    """Starts a background HTTP health/webhook server if PORT environment variable is present."""
+    global _HEALTH_SERVER_STARTED
     port_str = os.getenv("PORT")
     if not port_str:
         return
+
+    with _HEALTH_SERVER_LOCK:
+        if _HEALTH_SERVER_STARTED:
+            return
+        _HEALTH_SERVER_STARTED = True
 
     try:
         port = int(port_str)
@@ -413,13 +580,122 @@ def start_health_server():
     def run_server():
         try:
             server = http.server.ThreadingHTTPServer(("0.0.0.0", port), HealthCheckHandler)
-            logger.info(f"Cloud health check HTTP server listening on port {port}")
+            logger.info(f"Cloud HTTP server listening on port {port}")
             server.serve_forever()
         except Exception as e:
-            logger.warning(f"Could not start cloud health server on port {port}: {e}")
+            logger.warning(f"Could not start cloud HTTP server on port {port}: {e}")
 
     server_thread = threading.Thread(target=run_server, daemon=True, name="HealthCheckServer")
     server_thread.start()
+
+
+def _start_keepalive_thread(public_base_url: str, stop_flag: threading.Event) -> None:
+    """Pings public Render URL periodically (<15m idle window) to reduce cold sleeps."""
+    if os.getenv("DISABLE_KEEPALIVE", "").strip() == "1":
+        return
+    target = f"{public_base_url.rstrip('/')}/healthz"
+
+    def _ping_loop():
+        # Wait 9 minutes between pings so Render's 15-minute free idle sleep stays reset during active periods
+        while not stop_flag.wait(540.0):
+            try:
+                requests.head(target, timeout=10)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_ping_loop, daemon=True, name="RenderKeepAlive")
+    t.start()
+
+
+def run_bot_with_cloud_support(app) -> None:
+    """
+    Runs the Telegram Application optimally:
+    - On cloud Web Services (PORT + HTTPS RENDER_EXTERNAL_URL / WEBHOOK_URL): runs Webhook mode
+      on the bound HTTP server + gentle keep-alive ping, so Telegram automatically wakes sleeping
+      containers on incoming messages with zero 409 conflicts.
+    - Locally or on Background Workers: falls back to standard long-polling cleanly.
+    """
+    from telegram import Update
+
+    port_str = os.getenv("PORT", "").strip()
+    public_url = get_public_webhook_base_url() if port_str else None
+    token = getattr(getattr(app, "bot", None), "token", None) or BOT_TOKEN
+
+    if port_str and public_url and token:
+        start_health_server()
+        wh_path = get_webhook_path(token)
+        wh_secret = get_webhook_secret_token(token)
+        full_webhook_url = f"{public_url}/{wh_path}"
+        keepalive_stop = threading.Event()
+
+        async def _serve_webhook() -> bool:
+            loop = asyncio.get_running_loop()
+            stop_event = asyncio.Event()
+
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig_val = getattr(signal, sig_name, None)
+                if sig_val is not None:
+                    try:
+                        loop.add_signal_handler(sig_val, stop_event.set)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
+
+            await app.initialize()
+            await app.start()
+            _configure_webhook_runtime(app=app, loop=loop, path=wh_path, secret=wh_secret, mode="webhook")
+
+            webhook_set = False
+            for attempt in range(3):
+                try:
+                    await app.bot.set_webhook(
+                        url=full_webhook_url,
+                        secret_token=wh_secret,
+                        allowed_updates=Update.ALL_TYPES,
+                        drop_pending_updates=False,
+                    )
+                    webhook_set = True
+                    break
+                except Exception as wh_err:
+                    logger.warning(f"set_webhook attempt {attempt + 1}/3 failed: {wh_err}")
+                    if attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+
+            if not webhook_set:
+                _configure_webhook_runtime(mode="polling")
+                await app.stop()
+                await app.shutdown()
+                return False
+
+            logger.info(f"Telegram Webhook registered on {public_url}/webhook/<redacted>")
+            _start_keepalive_thread(public_url, keepalive_stop)
+
+            try:
+                await stop_event.wait()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                keepalive_stop.set()
+                _configure_webhook_runtime(mode="stopping")
+                await app.stop()
+                await app.shutdown()
+            return True
+
+        try:
+            ran_webhook = asyncio.run(_serve_webhook())
+            if ran_webhook:
+                return
+            logger.warning("Falling back to polling mode after webhook registration failure...")
+        except KeyboardInterrupt:
+            keepalive_stop.set()
+            _configure_webhook_runtime(mode="stopped")
+            return
+        except Exception as exc:
+            keepalive_stop.set()
+            _configure_webhook_runtime(mode="polling")
+            logger.warning(f"Webhook runner failed ({exc}), falling back to polling...")
+
+    _configure_webhook_runtime(mode="polling")
+    app.run_polling(drop_pending_updates=False, allowed_updates=Update.ALL_TYPES)
 
 
 
